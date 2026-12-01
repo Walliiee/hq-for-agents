@@ -1076,7 +1076,7 @@ def render_index(D):
 def render_machines(D):
     L = [GENERATED, "# Machines", "",
          "Local repo state on each machine, written by `hq snapshot` (it runs with every `hq log` and `hq sync`). "
-         "Check it before switching Macs: anything listed under not pushed or uncommitted exists only on that machine. "
+         "Check it before switching machines: anything listed under not pushed or uncommitted exists only on that machine. "
          "Ahead counts are as of each repo's last fetch.", ""]
     if not D.machines:
         L.append("No snapshots yet.")
@@ -2008,7 +2008,7 @@ def cmd_doctor(ctx, a):
         print(f"{'ok ' if good else 'FIX'}  {text}" + (f"\n     -> {fix}" if fix and not good else ""))
 
     line(sys.version_info >= (3, 9), f"python {sys.version.split()[0]}", "install Python 3.9+")
-    line(shutil.which("git") is not None, "git on PATH", "install git (xcode-select --install)")
+    line(shutil.which("git") is not None, "git on PATH", "install git (macOS: xcode-select --install; Linux: your package manager)")
     line((ctx.root / ".git").exists(), f"HQ clone at {ctx.root}", "clone your HQ repo to ~/hq (README.md)")
     if not (ctx.root / ".git").exists():
         sys.exit(1)
