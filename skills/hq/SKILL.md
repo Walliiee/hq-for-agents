@@ -89,8 +89,9 @@ End your reply with an `hq` block. The user forwards it to an agent with a shell
 If `hq` is missing and the user wants HQ:
 
 1. Ask the user once which GitHub account owns it, then create their own **private** copy of the template: `gh repo create <owner>/hq --private --template Walliiee/hq-for-agents --clone` (or clone the copy they already have) and move or clone it to `~/hq`. Never make it public: machine snapshots list local repos and their state.
-2. Run `~/hq/install.sh --machine <short name>`, then `hq doctor`.
-3. Help them make it theirs: the areas table and "What does not go here" in `~/hq/AGENTS.md`, one `areas/<slug>/README.md` per area, and `.hq/config.json` (extra tools, snapshot skip patterns, Claude account names). Commit those edits with `hq save`.
+2. In a new copy, run `~/hq/bin/hq init` once (it sets the engine source, checks `AGENTS.md` and an area, builds the first views and pushes). Skip it for a copy that already has updates.
+3. Run `~/hq/install.sh --machine <short name>`, then `hq doctor`.
+4. Help them make it theirs: the areas table and "What does not go here" in `~/hq/AGENTS.md`, one `areas/<slug>/README.md` per area, and `.hq/config.json` (extra tools, snapshot skip patterns, Claude account names). Commit those edits with `hq save`.
 
 Connecting each tool is described in `~/hq/system/connect.md`.
 

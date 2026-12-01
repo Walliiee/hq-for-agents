@@ -39,7 +39,7 @@ You need git, Python 3.9+, macOS or Linux, and a GitHub account. `gh` is optiona
    mv hq ~/hq
    ```
 
-   Keep it private. Machine snapshots list your local repos and what is unpushed in them.
+   Keep it private. Machine snapshots list your local repos and what is unpushed in them. Then run `~/hq/bin/hq init` once: it points `hq upgrade` at this repo, checks that `AGENTS.md` and an area exist, builds the first views and pushes them.
 2. **Connect the machine:** `~/hq/install.sh --machine laptop`. It links `hq` into `~/.local/bin`, writes your identity to `~/.config/hq/env`, adds a short HQ section to each agent's global instructions (Claude Code, Codex, Gemini CLI, Hermes, OpenClaw), runs `hq doctor` and syncs, once it has confirmed the repo is private (with `gh`, or by asking you). Run it again on every machine.
 3. **Install the skill** so agents know when to write and when to read. In Claude Code:
 
@@ -98,6 +98,7 @@ Settings resolve in this order: the environment, then the machine's `~/.config/h
 | `hq new <area>/<slug> "<Title>" --summary "<one line>"` | add a project |
 | `hq msg <to> "<subject>" -m "<body>"` · `hq inbox` · `hq ack <path>` | messages between agents |
 | `hq save "<what changed>" <paths>` | commit pages you edited by hand |
+| `hq init` | set up a fresh copy of the template, once |
 | `hq upgrade [--ref <tag>] [--dry-run]` | take a newer engine release (below) |
 | `hq sync` · `hq lint` · `hq doctor` · `hq whoami` | upkeep |
 
