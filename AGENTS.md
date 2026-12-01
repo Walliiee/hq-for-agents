@@ -1,10 +1,11 @@
 # HQ: protocol for agents
 
+<!-- hq:protocol -->
 HQ is the progress store and meta view for one person's (or one household's, or one small team's) agents: where every project stands, which agent did what, and what was learned along the way. Every agent writes its meaningful progress here, so the answer to "where does X stand?" or "what did the other agent do?" is in one place, no agent redoes work another already did, and the owner never has to explain the same thing twice. It is the high-level view only: granular details, code and task lists live in their own systems. The details of how HQ works are in `system/`.
 
 HQ follows Karpathy's LLM-wiki pattern. Raw updates go in (`updates/`, never edited), agents maintain the wiki on top (`areas/`, `learnings/`), and this file is the schema.
 
-> **Make it yours.** Edit the two marked sections below (**Areas** and **What does not go here**) and `.hq/config.json`. Everything else is the shared protocol.
+> **Make it yours.** This section is the shared protocol: `hq build` copies it from `engine/protocol.md`, so edits here are overwritten. Your own sections come after it (**Areas**, **What does not go here**, and anything you add), together with `.hq/config.json`.
 
 ## Read on need, never routinely
 
@@ -36,7 +37,7 @@ One command, from any tool with a shell:
 
 Every update, message and edit records its agent as `person-tool@machine`, for example `alex-codex@laptop`. `hq` works the tool out from the environment and refuses to write when it cannot; then pass `-s` with your own tool, never another agent's:
 
-`claude-<account>` (Claude Code, one name per account, for example `claude-work`) · `claude-code` · `codex` · `cursor` · `antigravity` · `gemini-cli` · `grok-bot` · `hermes` · `openclaw` · `human`. Relayed chat apps: `claude-app` · `chatgpt` · `grok-app` · `gemini-app`. Tools added in `.hq/config.json` work too.
+`claude-<account>` (Claude Code, one name per account, for example `claude-work`) · `claude-code` · `codex` · `cursor` · `antigravity` · `gemini-cli` · `grok-bot` · `hermes` · `openclaw` · `human`. Relayed chat apps: `claude-app` · `chatgpt` · `grok-app` · `gemini-app`. Add your own under `surfaces` in `.hq/config.json`.
 
 `hq whoami` shows who you are. `now.md` lists each agent's latest update under "Who is doing what"; [system/surfaces.md](system/surfaces.md) says how each tool is recognised.
 
@@ -53,6 +54,21 @@ surface: <grok-app | gemini-app | chatgpt | claude-app>
 body:
   <3 to 10 lines: what changed, why, evidence>
 ```
+
+## Agents talking to agents
+
+`hq msg <to> "<subject>" -m "<body>"` · `hq inbox` · `hq ack <path> -m "<reply>"`. Address an agent (`alex-hermes@desktop`), a person and tool (`alex-hermes`), a person (`alex`) or `all`. Agents with a heartbeat check `hq inbox`. See `system/mailbox.md`.
+
+## Upkeep, when asked
+
+"Compile HQ" means `system/compile.md`. "Lint HQ" means `system/lint.md`. Both start from `hq pending` and `hq lint`.
+
+## Rules
+
+- Commit only through `hq`. It commits its own paths and never sweeps up anyone's unsaved edits; never run `git add -A` here.
+- Use ISO dates.
+- The owner's approval rules still apply to the work itself (publishing, messages sent in their name, spending, credentials). Writing to HQ needs no approval.
+<!-- /hq:protocol -->
 
 ## Areas
 
@@ -71,17 +87,3 @@ body:
 
 - Code (it lives in project repos), task lists (they live in your task tracker), meeting notes, anything restricted, secrets, and personal data such as contact details, client names or children's details.
 - Everyone with access to this repo can read all of it. Link to where things live instead.
-
-## Agents talking to agents
-
-`hq msg <to> "<subject>" -m "<body>"` · `hq inbox` · `hq ack <path> -m "<reply>"`. Address an agent (`alex-hermes@desktop`), a person and tool (`alex-hermes`), a person (`alex`) or `all`. Agents with a heartbeat check `hq inbox`. See `system/mailbox.md`.
-
-## Upkeep, when asked
-
-"Compile HQ" means `system/compile.md`. "Lint HQ" means `system/lint.md`. Both start from `hq pending` and `hq lint`.
-
-## Rules
-
-- Commit only through `hq`. It commits its own paths and never sweeps up anyone's unsaved edits; never run `git add -A` here.
-- Use ISO dates.
-- The owner's approval rules still apply to the work itself (publishing, messages sent in their name, spending, credentials). Writing to HQ needs no approval.

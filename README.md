@@ -82,6 +82,8 @@ Already have the plugin and no HQ yet? Ask your agent to "set up HQ": the skill 
 - `claude_accounts`: what to call each Claude Code config folder. `~/.claude-<x>` is already called `<x>`.
 - `claude_login_rules`: used by `install.sh` to name a folder from the account logged in to it. The first rule whose text appears in the login wins; `""` matches any login.
 
+`AGENTS.md` starts with the shared protocol, which `hq build` copies from `engine/protocol.md`; your own sections follow it. The files listed in `.hq/engine-files` belong to the engine; everything else is yours.
+
 Settings resolve in this order: the environment, then the machine's `~/.config/hq/env`, then `.hq/config.json`, then the defaults. Commit your edits with `hq save "<what changed>" <paths>`.
 
 ## Commands

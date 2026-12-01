@@ -56,6 +56,8 @@ SURFACES = {
     "claude-code": "Claude Code, account not recorded",
 }
 CHAT_SURFACES = ("claude-app", "chatgpt", "grok-app", "gemini-app")
+BUILTIN_SURFACES = tuple(SURFACES)  # before .hq/config.json adds the owner's own tools
+PROTOCOL_SOURCE = "engine/protocol.md"  # the shared protocol; `hq build` copies it into AGENTS.md
 PROGRESS_GAP_HOURS = 8  # one agent's progress updates on one project come at least this far apart
 DEFAULT_SNAPSHOT_SKIP = "*brain*,*private*"  # private repos never show in snapshots; set your own in .hq/config.json
 GENERATED = "<!-- hq:generated -->"
@@ -1094,10 +1096,41 @@ def render_machines(D):
     return "\n".join(L) + ("\n" if not L[-1] == "" else "")
 
 
+def render_tools():
+    """The tools an agent may pass with -s, as AGENTS.md lists them."""
+    def named(keys):
+        return " · ".join(f"`{k}`" for k in keys)
+    own = [k for k in BUILTIN_SURFACES if k not in CHAT_SURFACES and k not in ("hq-sync", "claude-code")]
+    text = ("`claude-<account>` (Claude Code, one name per account, for example `claude-work`) · `claude-code` · "
+            + named(own) + ". Relayed chat apps: " + named(CHAT_SURFACES) + ".")
+    extra = [k for k in SURFACES if k not in BUILTIN_SURFACES]
+    if extra:
+        return text + " Added in `.hq/config.json`: " + " · ".join(f"`{k}` ({SURFACES[k]})" for k in extra) + "."
+    return text + " Add your own under `surfaces` in `.hq/config.json`."
+
+
+def render_protocol(ctx):
+    """The hq:protocol block of AGENTS.md: engine/protocol.md without its leading comment, tools filled in.
+    None when this HQ has no protocol source."""
+    src = ctx.root / PROTOCOL_SOURCE
+    if not src.is_file():
+        return None
+    text = read(src)
+    if text.lstrip().startswith("<!--"):
+        text = text[text.index("-->") + 3:]
+    return text.strip("\n").replace("{{tools}}", render_tools())
+
+
 def build(ctx):
     """Regenerate every view; return the repo-relative paths that changed."""
     D = Data(ctx)
     changed = []
+    agents = ctx.root / "AGENTS.md"
+    protocol = render_protocol(ctx) if agents.is_file() else None
+    if protocol is not None:
+        new = replace_block(read(agents), "protocol", protocol)
+        if new is not None and write_if_changed(agents, new):  # no block: the owner keeps the whole file
+            changed.append("AGENTS.md")
     for p in D.projects:
         text = read(p.path)
         block = render_live(D, p)
@@ -1605,8 +1638,9 @@ def cmd_save(ctx, a):
     rels = []
     for p in a.paths:
         full = Path(p) if os.path.isabs(p) else (Path.cwd() / p)
-        if not full.exists() and (ctx.root / p).exists():
-            full = ctx.root / p
+        if not os.path.isabs(p) and (ctx.root / p).exists() and (
+                not full.exists() or ctx.rel(full.resolve()).startswith("..")):
+            full = ctx.root / p  # e.g. `hq save ... AGENTS.md` run from another repo that has its own AGENTS.md
         r = ctx.rel(full.resolve()) if full.exists() else ctx.rel(full)
         if r.startswith(".."):
             die(f"{p} is outside HQ")
