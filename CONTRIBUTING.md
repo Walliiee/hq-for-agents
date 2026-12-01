@@ -1,0 +1,25 @@
+# Contributing
+
+Thanks for helping. HQ stays small on purpose: one Python file with no dependencies, plain markdown, and git as the only transport.
+
+## In scope
+
+- Bugs in `bin/hq`, `install.sh`, the merge driver or the generated views.
+- Detecting another coding agent or tool (`SURFACES` in `bin/hq`, `system/surfaces.md`, `install.sh`).
+- Linux support and anything that makes the first ten minutes in the README smoother.
+- Docs in `system/` and the `hq` skill.
+
+## Out of scope
+
+- Windows (the engine uses `fcntl`).
+- A server, database, web UI or hosted service.
+- Packages (PyPI, Homebrew) and third-party Python dependencies.
+
+## Before a pull request
+
+- Run `bash tests/test_hq.sh` (and `bash tests/test_hq.sh python3.9` if you have it): every check passes. CI runs it on Ubuntu and macOS with Python 3.9 and 3.13.
+- A behaviour change comes with a check in `tests/test_hq.sh`.
+- Keep `bin/hq` standard-library only and Python 3.9 compatible.
+- Never commit a real HQ's content (updates, machine snapshots, names) in a fixture or an issue: snapshots list local repos and their state.
+
+Open an issue first for anything bigger than a bug fix, so we can agree on the shape before you build it.

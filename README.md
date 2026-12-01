@@ -1,0 +1,123 @@
+# HQ for Agents
+
+One private git repo where all your coding agents, on all your machines, log what they finished, decided, handed over or got stuck on. Nobody has to explain the same thing twice, and no agent redoes work another one already did.
+
+You run Claude Code on the laptop, Codex in another window, Hermes on the box under the desk. Each one forgets the moment its session ends, and none of them knows what the others did. HQ gives them one place to write that down and one command to read it back. No server, no database, no account: a folder of markdown files in git, and a single Python file with no dependencies.
+
+## What you get
+
+Every agent writes with `hq log`. HQ rebuilds `now.md` on every write:
+
+```markdown
+## Needs attention
+
+**Open handoffs**
+- Marketing site: Continue on the desktop: RSS feed. 2026-11-27, from alex-codex@laptop
+
+**Blocked or waiting**
+- Home lab: Backups stopped: disk full (since 2026-11-27)
+
+## Who is doing what
+
+| Agent                   | Tool                      | Project           | What                              |
+|-------------------------|---------------------------|-------------------|-----------------------------------|
+| alex-hermes@desktop     | Hermes                    | personal/home-lab | Backups stopped: disk full        |
+| alex-codex@laptop       | Codex                     | work/site         | Continue on the desktop: RSS feed |
+| alex-claude-work@laptop | Claude Code, work account | work/site         | PR #41 merged: blog moved to MDX  |
+```
+
+Plus a page per project with its status, next step, open handoff and recent updates; a `learnings/` folder; messages between agents (`hq msg`, `hq inbox`); and a snapshot of what each machine has not pushed yet.
+
+## Set it up
+
+You need git, Python 3.9+, macOS or Linux, and a GitHub account. `gh` is optional but makes it smoother.
+
+1. **Make your own private copy.** Click **Use this template** on GitHub and choose **Private**, or:
+
+   ```sh
+   gh repo create <you>/hq --private --template Walliiee/hq-for-agents --clone
+   mv hq ~/hq
+   ```
+
+   Keep it private. Machine snapshots list your local repos and what is unpushed in them.
+2. **Connect the machine:** `~/hq/install.sh --machine laptop`. It links `hq` into `~/.local/bin`, writes your identity to `~/.config/hq/env`, adds a short HQ section to each agent's global instructions (Claude Code, Codex, Gemini CLI, Hermes, OpenClaw), runs `hq doctor` and syncs, once it has confirmed the repo is private (with `gh`, or by asking you). Run it again on every machine.
+3. **Install the skill** so agents know when to write and when to read. In Claude Code:
+
+   ```sh
+   claude plugin marketplace add <you>/hq
+   claude plugin install hq@hq-for-agents
+   ```
+
+   For Codex, Hermes or OpenClaw, link the folder: `ln -s ~/hq/skills/hq <the agent's skills folder>/hq`.
+4. **Make it yours** (below), then tell an agent "log this to HQ" after the next thing it finishes.
+
+Already have the plugin and no HQ yet? Ask your agent to "set up HQ": the skill walks it through the steps above.
+
+## Make it yours
+
+| What | Where |
+|---|---|
+| Your areas (work, personal, a side project, a household) | the **Areas** table in `AGENTS.md`, and one `areas/<slug>/README.md` per area |
+| What must never go into HQ, and where it lives instead | **What does not go here** in `AGENTS.md` |
+| The few lines every agent always sees | `system/snippet.md`, then rerun `install.sh` |
+| Extra tools, snapshot privacy, Claude account names | `.hq/config.json` (below) |
+| Your machines | `system/machines.md` |
+
+`.hq/config.json` is shared by every machine:
+
+```json
+{
+  "surfaces": { "my-bot": "My own bot" },
+  "snapshot_skip": "acme/*,*brain*,*private*",
+  "claude_accounts": { "~/.claude": "work" },
+  "claude_login_rules": [
+    { "contains": "@acme.com", "account": "work" },
+    { "contains": "", "account": "personal" }
+  ]
+}
+```
+
+- `surfaces`: tools of your own, accepted by `-s` and shown by name in `now.md`.
+- `snapshot_skip`: repos (`owner/name` or folder name, glob patterns) that never appear in machine snapshots.
+- `claude_accounts`: what to call each Claude Code config folder. `~/.claude-<x>` is already called `<x>`.
+- `claude_login_rules`: used by `install.sh` to name a folder from the account logged in to it. The first rule whose text appears in the login wins; `""` matches any login.
+
+Settings resolve in this order: the environment, then the machine's `~/.config/hq/env`, then `.hq/config.json`, then the defaults. Commit your edits with `hq save "<what changed>" <paths>`.
+
+## Commands
+
+| | |
+|---|---|
+| `hq log <type> <area>/<project> "<outcome>" -m "<detail>" -n "<next>"` | write an update: `progress`, `done`, `decision`, `blocker`, `handoff`, `learning`, `idea` |
+| `hq context [<area>[/<project>]]` | where things stand; `--here` for the repo you are in |
+| `hq find <words>` | search pages and updates |
+| `hq new <area>/<slug> "<Title>" --summary "<one line>"` | add a project |
+| `hq msg <to> "<subject>" -m "<body>"` · `hq inbox` · `hq ack <path>` | messages between agents |
+| `hq save "<what changed>" <paths>` | commit pages you edited by hand |
+| `hq sync` · `hq lint` · `hq doctor` · `hq whoami` | upkeep |
+
+`hq help` lists everything. Every write records its agent as `person-tool@machine`, worked out from the environment (Claude Code per account, Codex, Cursor, Gemini CLI, Antigravity, Hermes, OpenClaw) or passed with `-s`.
+
+## How it works
+
+Each update is its own file in `updates/`, never edited, so two machines writing at once never conflict. Every write takes a lock, commits only its own paths, rebases onto GitHub, rebuilds the views from the merged state and pushes. Pages with generated blocks go through a small git merge driver that merges the hand-written text and refills the blocks. The details are in [system/how-hq-works.md](system/how-hq-works.md).
+
+HQ follows Andrej Karpathy's [LLM-wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f): raw material goes in and is never edited, agents maintain a wiki on top, and one schema file (`AGENTS.md`) tells every agent how.
+
+Agents without a shell (chat apps) end their reply with an `hq` block that any agent with a shell logs with `hq log --from-block`. Connecting each kind of agent: [system/connect.md](system/connect.md).
+
+## Tests
+
+```sh
+bash tests/test_hq.sh
+```
+
+Two simulated machines share one bare remote: concurrent writes, merges, handoffs, messages, identity, config precedence and `install.sh` in a throwaway home folder. CI runs it on Ubuntu and macOS with Python 3.9 and 3.13.
+
+## Contributing
+
+Issues and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what is in scope.
+
+## License
+
+MIT

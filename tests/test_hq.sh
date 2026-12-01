@@ -1,0 +1,271 @@
+#!/bin/bash
+# End-to-end test of bin/hq: two "machines" sharing one bare remote.
+# Usage: tests/test_hq.sh [python]   (python defaults to python3)
+set -u
+PY="${1:-python3}"
+SRC="$(cd "$(dirname "$0")/.." && pwd -P)"
+T="$(mktemp -d "${TMPDIR:-/tmp}/hqtest.XXXXXX")"
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS+1)); echo "  ok   $*"; }
+bad()  { FAIL=$((FAIL+1)); echo "  FAIL $*"; }
+check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+
+export HQ_CONFIG=/dev/null HQ_GIT_NAME="Test" HQ_GIT_EMAIL="test@example.invalid" HQ_WHO=alex PYTHONDONTWRITEBYTECODE=1
+unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CONFIG_DIR HQ_SURFACE HQ_CLAUDE_ACCOUNTS HQ_SNAPSHOT_SKIP
+
+# --- fake code repos for snapshots
+mkdir -p "$T/code"
+git init -q -b main "$T/code/remote-app.git" --bare
+git clone -q "$T/code/remote-app.git" "$T/code/app" 2>/dev/null
+( cd "$T/code/app" && git config user.email t@e.x && git config user.name t && echo a > a && git add a && git commit -qm init && git push -q origin main \
+  && git checkout -qb feature/x && echo b > b && git add b && git commit -qm wip && git checkout -q main && echo dirty >> a )
+git init -q -b main "$T/code/local-only" && ( cd "$T/code/local-only" && git config user.email t@e.x && git config user.name t && echo z > z && git add z && git commit -qm z )
+# a company repo and a private brain: snapshots must never show them
+git init -q -b main "$T/code/company" && ( cd "$T/code/company" && git config user.email t@e.x && git config user.name t && echo c > c && git add c && git commit -qm c && git remote add origin https://github.com/acme/secret.git )
+git init -q -b main "$T/code/my-brain" && ( cd "$T/code/my-brain" && git config user.email t@e.x && git config user.name t && echo m > m && git add m && git commit -qm m )
+
+# --- seed repo + bare remote
+git init -q --bare -b main "$T/remote.git"
+mkdir -p "$T/seed/bin" "$T/seed/areas/work"
+cp "$SRC/bin/hq" "$SRC/install.sh" "$T/seed/bin/" && mv "$T/seed/bin/install.sh" "$T/seed/install.sh"; cp "$SRC/.gitattributes" "$T/seed/"
+mkdir -p "$T/seed/system" "$T/seed/.hq" && cp "$SRC/system/snippet.md" "$T/seed/system/"
+# the repo's own settings: a company repo pattern to skip, one extra tool, a Claude folder name and a login rule
+cat > "$T/seed/.hq/config.json" <<EOF
+{
+  "snapshot_skip": "acme/*,*brain*",
+  "surfaces": {"my-bot": "My own bot"},
+  "claude_accounts": {"$T/home/.claude": "team"},
+  "claude_login_rules": [{"contains": "@acme.test", "account": "work"}, {"contains": "", "account": "personal"}]
+}
+EOF
+cat > "$T/seed/areas/work/README.md" <<'EOF'
+---
+title: Work
+summary: Test area.
+order: 1
+---
+# Work
+
+Intro line.
+
+<!-- hq:projects -->
+<!-- /hq:projects -->
+
+## Where things live
+
+- nowhere
+EOF
+cat > "$T/seed/areas/work/app.md" <<'EOF'
+---
+title: The app
+area: work
+summary: A test app.
+repo: test/remote-app
+---
+# The app
+
+<!-- hq:live -->
+<!-- /hq:live -->
+
+## About
+
+Line one about.
+Line two about.
+Line three about.
+
+## Notes
+
+Note one.
+EOF
+( cd "$T/seed" && git init -q -b main && git config user.email t@e.x && git config user.name t && git add -A && git commit -qm seed && git remote add origin "$T/remote.git" && git push -q origin main )
+git clone -q "$T/remote.git" "$T/A"; git clone -q "$T/remote.git" "$T/B"
+printf '%s\n' "$T/code/app" "$T/code/local-only" "$T/code/company" "$T/code/my-brain" > "$T/reposA"; : > "$T/reposB"
+A() { HQ_DIR="$T/A" HQ_MACHINE=mba HQ_REPOS_FILE="$T/reposA" "$PY" "$T/A/bin/hq" "$@"; }
+B() { HQ_DIR="$T/B" HQ_MACHINE=mmini HQ_REPOS_FILE="$T/reposB" "$PY" "$T/B/bin/hq" "$@"; }
+
+echo "== basic log"
+out=$(A log done work/app "First thing shipped" -m "Body line" -n "Do the next thing" -s claude-code 2>&1); echo "  $out"
+check "A pushed" '[[ "$out" == *"pushed to GitHub"* ]]'
+check "update file exists" 'ls "$T/A/updates/"*/*/*first-thing-shipped.md >/dev/null 2>&1'
+check "live block has status+next" 'grep -q "\*\*Next:\*\* Do the next thing" "$T/A/areas/work/app.md"'
+check "area table filled" 'grep -q "| \[The app\](app.md) | active | Do the next thing" "$T/A/areas/work/README.md"'
+check "now.md generated" 'head -1 "$T/A/now.md" | grep -q "hq:generated"'
+check "log line" 'grep -q "^- \[.*\] done | work/app | First thing shipped — alex-claude-code@mba" "$T/A/log.md"'
+check "snapshot json for A" '[ -f "$T/A/machines/alex-mba.json" ]'
+check "unpushed branch detected" 'grep -q "feature/x" "$T/A/machines/alex-mba.json"'
+check "dirty detected in now.md" 'grep -q "1 uncommitted change" "$T/A/now.md"'
+
+echo "== concurrent writes (A offline-style local commit, B pushes, A syncs)"
+A log progress work/app "A local work" -m "from A" -n "next from A" -s codex --no-push >/dev/null 2>&1
+B log decision work/app "B decided something" -m "from B" -s cursor >/dev/null 2>&1
+out=$(A sync 2>&1); echo "  $out"
+check "A sync pushed" '[[ "$out" == *"pushed to GitHub"* ]]'
+B context work/app >/dev/null 2>&1
+check "B sees A's update after pull" 'ls "$T/B/updates/"*/*/*a-local-work.md >/dev/null 2>&1'
+check "no conflict markers anywhere" '! grep -rIl "^<<<<<<<\|^>>>>>>>" "$T/A" --exclude-dir=.git >/dev/null'
+check "log has all 3 entries" '[ "$(grep -c "^- \[" "$T/A/log.md")" -ge 3 ]'
+check "live block shows decision" 'grep -q "B decided something" "$T/A/areas/work/app.md"'
+check "next is latest explicit (from A)" 'grep -q "\*\*Next:\*\* next from A" "$T/A/areas/work/app.md"'
+check "A and B identical after both sync" 'B sync >/dev/null 2>&1; A sync >/dev/null 2>&1; B sync >/dev/null 2>&1; [ -z "$(diff -rq -x .git "$T/A" "$T/B")" ]'
+
+echo "== hand edits on different lines merge cleanly"
+( cd "$T/A" && perl -pi -e 's/Line one about./Line one about, edited on A./' areas/work/app.md ) && A save "edit about on A" areas/work/app.md -s claude-code >/dev/null 2>&1
+( cd "$T/B" && git pull -q --rebase origin main 2>/dev/null; true )
+B sync >/dev/null 2>&1
+( cd "$T/B" && perl -pi -e 's/Note one./Note one, edited on B./' areas/work/app.md )
+A log progress work/app "A again" -s claude-code >/dev/null 2>&1
+out=$(B save "edit notes on B" areas/work/app.md -s codex 2>&1); echo "  $out"
+check "B save pushed" '[[ "$out" == *"pushed to GitHub"* ]]'
+A sync >/dev/null 2>&1
+check "both hand edits present on A" 'grep -q "edited on A" "$T/A/areas/work/app.md" && grep -q "edited on B" "$T/A/areas/work/app.md"'
+check "live block still filled" 'grep -q "A again" "$T/A/areas/work/app.md"'
+
+echo "== same-line edits: real conflict is reported, nothing lost"
+( cd "$T/A" && perl -pi -e 's/Line two about./Line two: A version./' areas/work/app.md ) && A save "A edits line two" areas/work/app.md -s claude-code >/dev/null 2>&1
+( cd "$T/B" && perl -pi -e 's/Line two about./Line two: B version./' areas/work/app.md )
+out=$(B save "B edits line two" areas/work/app.md -s codex 2>&1); echo "  $out"
+check "conflict reported" '[[ "$out" == *"conflicting edit"* ]]'
+check "B not stuck mid-rebase" '[ ! -d "$T/B/.git/rebase-merge" ] && [ ! -d "$T/B/.git/rebase-apply" ]'
+check "B keeps its local commit" 'git -C "$T/B" log -1 --format=%s | grep -q "B edits line two"'
+# resolve: B takes A's line, then syncs
+( cd "$T/B" && git reset -q --hard origin/main ) ; B sync >/dev/null 2>&1
+
+echo "== uncommitted edit that clashes with GitHub goes to the stash, never into a commit"
+( cd "$T/A" && perl -pi -e 's/Line three about./Line three: A committed./' areas/work/app.md ) && A save "A edits line three" areas/work/app.md -s claude-code >/dev/null 2>&1
+( cd "$T/B" && perl -pi -e 's/Line three about./Line three: B uncommitted./' areas/work/app.md )
+out=$(B log progress work/app "B logs something unrelated" -s codex 2>&1); echo "  $out" | head -3
+check "B's log still pushed" '[[ "$out" == *"pushed to GitHub"* ]]'
+check "B's tree has no markers" '! grep -q "^<<<<<<< " "$T/B/areas/work/app.md"'
+check "B's edit kept in stash" 'git -C "$T/B" stash list | grep -q autostash'
+check "B file matches GitHub (A's line)" 'grep -q "Line three: A committed." "$T/B/areas/work/app.md"'
+git -C "$T/B" stash drop -q
+
+echo "== handoff and blocker"
+A log handoff work/app "Continue on the mini: run the migration" -m "branch feature/x" -s claude-code >/dev/null 2>&1
+check "now.md lists open handoff" 'grep -q "Open handoffs" "$T/A/now.md"'
+B log progress work/app "Migration done on mini" --picked-up -s codex >/dev/null 2>&1; A sync >/dev/null 2>&1
+check "handoff closed after --picked-up" '! grep -q "Open handoffs" "$T/A/now.md"'
+A log blocker work/app "Waiting for API key from vendor" -s claude-code >/dev/null 2>&1
+check "blocked shown" 'grep -q "Blocked or waiting" "$T/A/now.md" && grep -q "\*\*Blocked\*\*" "$T/A/areas/work/app.md"'
+A log progress work/app "Key arrived" --unblocked -s claude-code >/dev/null 2>&1
+check "blocker cleared" '! grep -q "\*\*Blocked\*\*" "$T/A/areas/work/app.md"'
+
+echo "== learning, new project, set, mailbox"
+A log learning work/app "Short instructions get followed" -m "Agents ignore long instruction files. Keep them short." --tags agents,instructions -s claude-code >/dev/null 2>&1
+check "learning page created" '[ -f "$T/A/learnings/short-instructions-get-followed.md" ]'
+check "learning in index" 'grep -q "Short instructions get followed" "$T/A/index.md"'
+out=$(A log progress work/apx "typo target" -s claude-code 2>&1); check "typo suggests app" '[[ "$out" == *"Did you mean: work/app"* ]]'
+A new work/site "The site" --summary "A website." --repo test/site --where mba:~/code/site -n "Design it" -s claude-code >/dev/null 2>&1
+check "new project page" '[ -f "$T/A/areas/work/site.md" ] && grep -q "Design it" "$T/A/now.md"'
+A set work/site summary="A better website." -s claude-code >/dev/null 2>&1
+check "set summary" 'grep -q "summary: A better website." "$T/A/areas/work/site.md"'
+A msg alex-hermes@mmini "Can you check the backup?" -m "Please verify last night's backup." -s claude-code >/dev/null 2>&1
+out=$(B inbox -s hermes 2>&1); check "B hermes sees message" '[[ "$out" == *"Can you check the backup"* ]]'
+mf=$(cd "$T/B" && ls mailbox/alex-hermes@mmini/*.md | head -1)
+B ack "$mf" -m "Backup verified." -s hermes >/dev/null 2>&1; A sync >/dev/null 2>&1
+check "message moved to done" '[ -f "$T/A/mailbox/alex-hermes@mmini/done/$(basename "$mf")" ]'
+out=$(A inbox -s claude-code 2>&1); check "reply reaches sender" '[[ "$out" == *"Re: Can you check the backup"* ]]'
+
+echo "== context, here, print, from-block, pending, lint, find"
+out=$(A context 2>&1); check "context shows areas" '[[ "$out" == *"## Areas"* ]]'
+out=$(cd "$T/code/app" && git remote set-url origin https://github.com/test/remote-app.git && HQ_DIR="$T/A" HQ_MACHINE=mba "$PY" "$T/A/bin/hq" context --here --brief --no-pull 2>&1)
+check "--here maps repo to project" '[[ "$out" == *"The app (work/app)"* ]]'
+out=$(cd "$T" && HQ_DIR="$T/A" HQ_MACHINE=mba "$PY" "$T/A/bin/hq" context --here --brief --no-pull 2>&1); check "--here silent elsewhere" '[ -z "$out" ]'
+out=$(A log done work/app "Printed only" -m "x" --print -s codex 2>&1); check "--print writes nothing" '[[ "$out" == *"title: Printed only"* ]] && ! ls "$T/A/updates/"*/*/*printed-only.md >/dev/null 2>&1'
+out=$(printf '```hq\ntype: done\nproject: work/app\ntitle: Relayed from phone\nnext: Phone next\nsurface: grok-app\nbody:\n  Line A\n  Line B\n```\n' | A log --from-block -s hermes 2>&1); echo "  $out"
+check "from-block logged" 'grep -rq "relayed_by: alex-hermes@mba" "$T/A/updates/" && grep -q "Phone next" "$T/A/now.md"'
+out=$(A pending 2>&1); check "pending lists updates" '[[ "$out" == *"not yet folded"* ]]'
+first=$(cd "$T/A" && ls updates/*/*/*.md | head -1); A compiled "$first" -s claude-code >/dev/null 2>&1
+check "compiled recorded" 'grep -q "$(basename "$first")" "$T/A/.hq/compiled"'
+out=$(A lint 2>&1); echo "$out" | sed 's/^/    lint: /' | head -5
+out=$(A find "migration" 2>&1); check "find hits" '[[ "$out" == *"migration"* ]]'
+out=$(A whoami -s cursor 2>&1); check "whoami" '[[ "$out" == *"alex-cursor@mba"* ]]'
+
+echo "== determinism: rebuild produces no diff"
+out=$(A build 2>&1); check "build idempotent" '[[ "$out" == *"nothing changed"* ]]'
+check "clean tree" '[ -z "$(git -C "$T/A" status --porcelain)" ]'
+check "no conflict markers in history tip" '! git -C "$T/A" grep -q -e "^<<<<<<< " -e "^>>>>>>> " HEAD -- .'
+check "remote has everything" '[ "$(git -C "$T/A" rev-list --count origin/main..main)" = "0" ]'
+
+echo "== race: 12 simultaneous updates from two machines"
+B sync >/dev/null 2>&1; A sync >/dev/null 2>&1
+for i in 1 2 3 4 5 6; do
+  A log progress work/app "race A$i" -m a -s claude-code --anyway >"$T/raceA$i.out" 2>&1 &
+  B log progress work/site "race B$i" -m b -s codex --anyway >"$T/raceB$i.out" 2>&1 &
+done; wait
+cat "$T"/race*.out | sed -E 's/^logged [^:]+: //' | sort | uniq -c | sed 's/^/    /'
+A sync >/dev/null 2>&1; B sync >/dev/null 2>&1; A sync >/dev/null 2>&1
+check "all 12 race updates on remote" '[ "$(git -C "$T/A" ls-tree -r --name-only origin/main updates | grep -c race)" = 12 ]'
+check "all 12 race lines in log.md" '[ "$(git -C "$T/A" show origin/main:log.md | grep -c "| race ")" = 12 ]'
+check "no markers on remote after race" '! git -C "$T/A" grep -q -e "^<<<<<<< " origin/main -- .'
+check "A and B fully pushed" '[ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ] && [ "$(git -C "$T/B" rev-list --count origin/main..main)" = 0 ]'
+check "remote now.md current" 'git -C "$T/A" show origin/main:now.md | diff -q - "$T/A/now.md" >/dev/null'
+
+echo "== who wrote what, small updates, archived projects, private repos"
+out=$(A log progress work/app "No tool given" -m x </dev/null 2>&1); check "write without a known tool is refused" '[[ "$out" == *"could not tell which tool"* ]]'
+out=$(A log progress work/app "Bad tool" -m x -s notatool </dev/null 2>&1); check "unknown tool is refused" '[[ "$out" == *"unknown tool"* ]]'
+check "refused writes left no update" '! ls "$T/A/updates/"*/*/*no-tool-given.md "$T/A/updates/"*/*/*bad-tool.md >/dev/null 2>&1'
+out=$(CLAUDECODE=1 CLAUDE_CONFIG_DIR="$T/home/.claude-personal" A whoami </dev/null 2>&1); check "Claude account from its config folder" '[[ "$out" == *"alex-claude-personal@mba"* ]]'
+out=$(CLAUDECODE=1 CLAUDE_CONFIG_DIR="$T/home/.claude" A whoami </dev/null 2>&1); check "Claude account from the repo config" '[[ "$out" == *"alex-claude-team@mba"* ]]'
+out=$(CLAUDECODE=1 CLAUDE_CONFIG_DIR="$T/home/.claude" HQ_CLAUDE_ACCOUNTS="$T/home/.claude=work" A whoami </dev/null 2>&1); check "Claude account from the mapping" '[[ "$out" == *"alex-claude-work@mba"* ]]'
+out=$(CLAUDECODE=1 CLAUDE_CONFIG_DIR="$T/home/.claude-personal" A log done work/site "Shipped by personal Claude" -m x </dev/null 2>&1)
+check "update records the Claude account" 'grep -rq "surface: claude-personal" "$T/A/updates/" && [[ "$out" == *"as alex-claude-personal@mba"* ]]'
+A log progress work/site "Small step one" -m x -s cursor >/dev/null 2>&1
+out=$(A log progress work/site "Small step two" -m x -s cursor 2>&1); check "second progress within hours is refused" '[[ "$out" == *"not a work log"* ]]'
+out=$(A log progress work/site "Separate milestone" -m x -s cursor --anyway 2>&1); check "--anyway lets a real milestone through" '[[ "$out" == *"pushed to GitHub"* ]]'
+out=$(A log progress work/site "Another agent's step" -m x -s codex 2>&1); check "another agent is not held back" '[[ "$out" == *"pushed to GitHub"* ]]'
+check "now.md shows who is doing what" 'grep -q "## Who is doing what" "$T/A/now.md" && grep -q "| alex-codex@mba | Codex |" "$T/A/now.md"'
+A set work/site archived="Tracked in the company's own systems" -s claude-code >/dev/null 2>&1
+check "archived project leaves the area table" '! grep -q "\[The site\](site.md)" "$T/A/areas/work/README.md"'
+check "archived project listed in the index" 'grep -q "archived: Tracked in the company" "$T/A/index.md"'
+out=$(A log progress work/site "After archive" -m x -s cursor --anyway 2>&1); check "logging to an archived project is refused" '[[ "$out" == *"archived in HQ"* ]]'
+check "snapshot skips company repos and brains" '! grep -q "acme/secret\|my-brain\|\"company\"" "$T/A/machines/alex-mba.json" && grep -q "\"name\": \"app\"" "$T/A/machines/alex-mba.json"'
+out=$(A build 2>&1); check "views still deterministic" '[[ "$out" == *"nothing changed"* ]]'
+
+echo "== settings from the repo config, and the environment winning over it"
+out=$(A whoami -s my-bot 2>&1); check "a tool added in .hq/config.json is accepted" '[[ "$out" == *"alex-my-bot@mba"* && "$out" == *"My own bot"* ]]'
+out=$(A snapshot -s claude-code 2>&1); check "snapshot_skip comes from the repo config" '[[ "$out" == *"skipping acme/*, *brain*"* ]]'
+out=$(HQ_SNAPSHOT_SKIP=none A snapshot -s claude-code 2>&1); check "the environment wins over the repo config" '[[ "$out" == *"skipping none"* ]]'
+
+echo "== install.sh in a fresh home"
+H="$T/ihome"; mkdir -p "$H/.codex" "$H/.claude"
+echo '{}' > "$H/.claude/settings.json"; echo '{"oauthAccount": {"emailAddress": "dev@acme.test"}}' > "$H/.claude.json"
+inst() { HOME="$H" HQ_CONFIG="$H/.config/hq/env" PATH="$H/.local/bin:$PATH" bash "$T/A/install.sh" --who alex --machine box "$@" >"$T/install.out" 2>&1; }
+inst; rc=$?
+check "install.sh runs" '[ "$rc" = 0 ]'
+check "install.sh writes the machine identity" 'grep -q "^HQ_WHO=alex$" "$H/.config/hq/env" && grep -q "^HQ_MACHINE=box$" "$H/.config/hq/env"'
+check "a Claude login rule names the account" 'grep -q "HQ_CLAUDE_ACCOUNTS=\"~/.claude=work\"" "$H/.config/hq/env"'
+check "install.sh adds the HQ section to Codex" 'grep -q "hq:begin" "$H/.codex/AGENTS.md" && grep -q "progress store" "$H/.codex/AGENTS.md"'
+check "install.sh links hq" '[ -L "$H/.local/bin/hq" ]'
+echo "HQ_SNAPSHOT_SKIP=mine/*" >> "$H/.config/hq/env"
+inst --no-tools
+check "a rerun keeps lines it does not manage" 'grep -q "^HQ_SNAPSHOT_SKIP=mine/\*$" "$H/.config/hq/env" && [ "$(grep -c "^HQ_WHO=" "$H/.config/hq/env")" = 1 ]'
+inst --uninstall
+check "--uninstall removes the HQ section and the link" '! grep -q "hq:begin" "$H/.codex/AGENTS.md" 2>/dev/null && [ ! -e "$H/.local/bin/hq" ]'
+
+echo "== install.sh syncs only to a remote it knows is private"
+check "a remote on this machine counts as private: the first sync ran" '[ -f "$T/A/machines/alex-box.json" ]'
+# fakes: launchctl only records (a real one would load a job for the user running the tests), and gh
+# answers PUBLIC for one repo and fails for everything else. GIT_ALLOW_PROTOCOL=file keeps git off the network.
+mkdir -p "$T/fakebin"
+printf '#!/bin/sh\necho "$*" >> "%s/launchctl.calls"\n' "$T" > "$T/fakebin/launchctl"
+printf '#!/bin/sh\ncase "$*" in *"repo view acme/public-hq"*) echo PUBLIC ;; *) exit 1 ;; esac\n' > "$T/fakebin/gh"
+chmod +x "$T/fakebin/launchctl" "$T/fakebin/gh"
+pinst() {  # pinst <clone> <origin url> <home> [install.sh args]: install from a clone whose origin is not on this machine
+  git clone -q "$T/remote.git" "$1" && git -C "$1" remote set-url origin "$2"; mkdir -p "$3"
+  local c="$1" h="$3"; shift 3
+  HOME="$h" HQ_CONFIG="$h/.config/hq/env" PATH="$T/fakebin:$h/.local/bin:$PATH" GIT_ALLOW_PROTOCOL=file \
+    bash "$c/install.sh" --who alex --machine pub --no-tools "$@" </dev/null >"$T/pinst.out" 2>&1
+}
+pinst "$T/U" "https://git.example.invalid/acme/hq.git" "$T/uhome" --sync 5; rc=$?
+check "an unchecked remote: install.sh still finishes" '[ "$rc" = 0 ]'
+check "an unchecked remote is not synced" 'grep -q "NOT SYNCED: could not check" "$T/pinst.out" && [ -z "$(ls "$T/U/machines/" 2>/dev/null | grep pub)" ]'
+check "an unchecked remote gets no sync job" 'grep -q "NO SYNC JOB" "$T/pinst.out" && [ ! -e "$T/uhome/Library/LaunchAgents/local.hq.sync.plist" ] && [ ! -e "$T/launchctl.calls" ]'
+mkdir -p "$T/phome/Library/LaunchAgents" && echo old > "$T/phome/Library/LaunchAgents/local.hq.sync.plist"
+pinst "$T/P" "https://github.com/acme/public-hq.git" "$T/phome" --sync 5; rc=$?
+check "a public remote is not synced" '[ "$rc" = 0 ] && grep -q "NOT SYNCED: .* is a public repo" "$T/pinst.out" && [ -z "$(ls "$T/P/machines/" 2>/dev/null | grep pub)" ]'
+check "a public remote loses an old sync job" '[ ! -e "$T/phome/Library/LaunchAgents/local.hq.sync.plist" ] && grep -q "^bootout" "$T/launchctl.calls" && ! grep -q "^bootstrap" "$T/launchctl.calls"'
+
+echo
+echo "PASS $PASS  FAIL $FAIL   (sandbox: $T)"
+[ "$FAIL" -eq 0 ]

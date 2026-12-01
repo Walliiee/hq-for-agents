@@ -1,0 +1,2199 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""hq: the one door into HQ, the shared progress and knowledge repo.
+
+Every machine, tool and agent reads and writes HQ through this script. Writes
+never conflict (each update is its own file), and the views (now.md, index.md,
+area tables, the live block on each project page) are rebuilt from the updates
+on every write, so they cannot drift.
+
+    hq context [<area>[/<project>]]      where things stand: read before work
+    hq log <type> <area>/<project> "<title>" -m "<body>" [-n "<next>"]
+
+`hq help` lists everything. Python 3.9+, standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import difflib
+import fcntl
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from collections import defaultdict
+from pathlib import Path
+
+VERSION = "2.0.0"
+
+TYPES = ("progress", "done", "decision", "blocker", "handoff", "learning", "idea")
+STATUSES = ("active", "waiting", "paused", "done", "idea", "dropped")
+STATUS_ORDER = {s: i for i, s in enumerate(("active", "waiting", "idea", "paused", "done", "dropped"))}
+# Every tool that may write to HQ (`-s`), with the name people see. Each write records one, so it is
+# always clear which agent wrote what. Claude Code is recorded per account: claude-<account>.
+# Add your own tools in .hq/config.json ("surfaces").
+SURFACES = {
+    "codex": "Codex",
+    "cursor": "Cursor",
+    "antigravity": "Antigravity",
+    "gemini-cli": "Gemini CLI",
+    "grok-bot": "Grok Bot",
+    "hermes": "Hermes",
+    "openclaw": "OpenClaw",
+    "claude-app": "Claude app (relayed)",
+    "chatgpt": "ChatGPT (relayed)",
+    "grok-app": "Grok app (relayed)",
+    "gemini-app": "Gemini app (relayed)",
+    "human": "a person, by hand",
+    "hq-sync": "the hq sync job",
+    "claude-code": "Claude Code, account not recorded",
+}
+CHAT_SURFACES = ("claude-app", "chatgpt", "grok-app", "gemini-app")
+PROGRESS_GAP_HOURS = 8  # one agent's progress updates on one project come at least this far apart
+DEFAULT_SNAPSHOT_SKIP = "*brain*,*private*"  # private repos never show in snapshots; set your own in .hq/config.json
+GENERATED = "<!-- hq:generated -->"
+GENERATED_FILES = ("now.md", "index.md", "machines/README.md")
+BLOCK_RE = re.compile(r"(<!-- hq:([a-z-]+) -->)(.*?)(<!-- /hq:\2 -->)", re.S)
+STALE_DAYS = 21
+HANDOFF_OLD_DAYS = 7
+BLOCKER_OLD_DAYS = 14
+MESSAGE_OLD_DAYS = 2
+RECENT_ON_PAGE = 5
+RECENT_ON_NOW = 15
+LOG_HEADER = (
+    "# Log\n\n"
+    "Chronological and append-only: one line per update, edit, message and maintenance pass. "
+    "Newest at the bottom. `grep '^- \\[' log.md | tail -20` shows the latest.\n\n"
+)
+
+
+# ---------------------------------------------------------------- small helpers
+
+def die(msg, code=1):
+    print(f"hq: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg):
+    print(f"hq: {msg}", file=sys.stderr)
+
+
+def slug(s, maxlen=60):
+    s = (s or "").strip().lower()
+    for a, b in (("æ", "ae"), ("ø", "oe"), ("å", "aa"), ("ß", "ss")):
+        s = s.replace(a, b)
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    return s[:maxlen].rstrip("-")
+
+
+def one_line(s):
+    return " ".join(str(s or "").split())
+
+
+def trunc(s, n):
+    s = one_line(s)
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def cell(s, n=90):
+    return trunc(s, n).replace("|", "\\|")
+
+
+def now():
+    return dt.datetime.now().astimezone()
+
+
+def stamp(d):
+    """ISO time with milliseconds, so updates written in the same second still sort correctly."""
+    return d.isoformat(timespec="milliseconds")
+
+
+def parse_date(s):
+    if not s:
+        return None
+    s = str(s).strip()
+    try:
+        d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            d = dt.datetime.strptime(s[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+    if d.tzinfo is None:
+        d = d.astimezone()
+    return d
+
+
+def day(d):
+    return d.strftime("%Y-%m-%d") if d else ""
+
+
+def minute(d):
+    return d.strftime("%Y-%m-%d %H:%M") if d else ""
+
+
+def read(p):
+    return Path(p).read_text(encoding="utf-8")
+
+
+def write_if_changed(p, text):
+    p = Path(p)
+    if p.exists() and read(p) == text:
+        return False
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name("." + p.name + ".hqtmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, p)
+    return True
+
+
+def tilde(path):
+    path = str(path)
+    home = str(Path.home())
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def as_list(v):
+    if v is None or v == "":
+        return []
+    return list(v) if isinstance(v, (list, tuple)) else [v]
+
+
+def truthy(v):
+    return str(v).strip().lower() in ("true", "yes", "1")
+
+
+def norm_remote(url):
+    url = (url or "").strip()
+    if not url:
+        return ""
+    url = re.sub(r"\.git$", "", url.rstrip("/"))
+    url = re.sub(r"^[a-z+]+://", "", url)
+    url = re.sub(r"^[^@/]+@", "", url)
+    url = url.replace(":", "/")
+    parts = [p for p in url.split("/") if p]
+    return "/".join(parts[-2:]).lower() if len(parts) >= 2 else url.lower()
+
+
+# ---------------------------------------------------------------- frontmatter
+
+YAML_PLAIN = re.compile(r"^[A-Za-z0-9~][A-Za-z0-9 ._/@+()'~,&-]*$")
+YAML_RESERVED = {"yes", "no", "true", "false", "on", "off", "null", "~", "y", "n"}
+
+
+def yq(v):
+    v = one_line(v)
+    if v == "":
+        return '""'
+    if YAML_PLAIN.match(v) and v.lower() not in YAML_RESERVED and ": " not in v and " #" not in v:
+        return v
+    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def yunq(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        return v[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if len(v) >= 2 and v[0] == v[-1] == "'":
+        return v[1:-1].replace("''", "'")
+    return v
+
+
+def parse_frontmatter(text):
+    """(meta, body) for the simple YAML HQ writes: `key: value`, `key:` + `  - item`, `[a, b]`."""
+    if not text.startswith("---\n"):
+        return {}, text
+    end = text.find("\n---", 3)
+    if end == -1:
+        return {}, text
+    meta, key = {}, None
+    for line in text[4:end].splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", line)
+        if m:
+            key, val = m.group(1), m.group(2).strip()
+            if val.startswith("[") and val.endswith("]"):
+                meta[key] = [yunq(x) for x in val[1:-1].split(",") if x.strip()]
+            else:
+                meta[key] = yunq(val)
+            continue
+        m = re.match(r"^\s+-\s+(.*)$", line)
+        if m and key:
+            if not isinstance(meta.get(key), list):
+                meta[key] = []
+            meta[key].append(yunq(m.group(1)))
+    body = text[end + 4:]
+    nl = body.find("\n")
+    body = body[nl + 1:] if nl != -1 else ""
+    return meta, body
+
+
+def dump_frontmatter(items):
+    out = ["---"]
+    for k, v in items:
+        if v is None:
+            continue
+        if isinstance(v, (list, tuple)):
+            if v:
+                out.append(f"{k}:")
+                out.extend(f"  - {yq(x)}" for x in v)
+        elif isinstance(v, bool):
+            out.append(f"{k}: {'true' if v else 'false'}")
+        else:
+            out.append(f"{k}: {yq(v)}")
+    out.append("---")
+    return "\n".join(out) + "\n"
+
+
+def set_frontmatter_keys(text, updates):
+    meta, body = parse_frontmatter(text)
+    for k, v in updates.items():
+        if v is None or v == "" or v == []:
+            meta.pop(k, None)
+        else:
+            meta[k] = v
+    return dump_frontmatter(list(meta.items())) + body
+
+
+def replace_block(text, name, content):
+    pat = re.compile(r"(<!-- hq:%s -->)(.*?)(<!-- /hq:%s -->)" % (name, name), re.S)
+    if not pat.search(text):
+        return None
+    inner = "\n" + content.strip("\n") + "\n" if content.strip() else "\n"
+    return pat.sub(lambda m: m.group(1) + inner + m.group(3), text, count=1)
+
+
+def insert_block_after_h1(text, name, content):
+    meta_end = 0
+    if text.startswith("---\n"):
+        e = text.find("\n---", 3)
+        meta_end = text.find("\n", e + 4) + 1 if e != -1 else 0
+    m = re.compile(r"^# .*$", re.M).search(text, meta_end)
+    at = m.end() if m else meta_end
+    block = f"\n\n<!-- hq:{name} -->\n{content.strip()}\n<!-- /hq:{name} -->\n\n"
+    return text[:at] + block + text[at:].lstrip("\n") if m else text[:at] + block.lstrip("\n") + "\n" + text[at:]
+
+
+# ---------------------------------------------------------------- configuration
+
+def load_env_file():
+    cfg = Path(os.path.expanduser(os.environ.get("HQ_CONFIG", "~/.config/hq/env")))
+    vals = {}
+    if cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:]
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            vals[k.strip()] = os.path.expanduser(v.strip().strip('"').strip("'"))
+    return cfg, vals
+
+
+def default_machine():
+    name = ""
+    if sys.platform == "darwin":
+        try:
+            name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True,
+                                  text=True, timeout=3).stdout.strip()
+        except Exception:
+            name = ""
+    s = slug(name or os.uname().nodename.split(".")[0])
+    for pat, short in (("macbook", "macbook"), ("mac-mini", "mac-mini"), ("macmini", "mac-mini"),
+                       ("mac-studio", "mac-studio"), ("imac", "imac")):
+        if pat in s:
+            return short
+    return s or "machine"
+
+
+def parse_claude_accounts(raw):
+    """HQ_CLAUDE_ACCOUNTS="~/.claude=work ~/.claude-personal=personal" -> {real config dir: surface}."""
+    out = {}
+    for item in re.split(r"[\s,]+", raw or ""):
+        d, sep, name = item.partition("=")
+        if sep and d and slug(name):
+            out[os.path.realpath(os.path.expanduser(d))] = "claude-" + slug(name)
+    return out
+
+
+def known_surface(s):
+    return s in SURFACES or bool(re.fullmatch(r"claude-[a-z0-9]+(-[a-z0-9]+)*", s or ""))
+
+
+def surface_label(s):
+    """The name people see for a tool: its SURFACES entry, or "Claude Code, <x> account" for claude-<x>."""
+    if s in SURFACES:
+        return SURFACES[s]
+    if re.fullmatch(r"claude-[a-z0-9]+(-[a-z0-9]+)*", s or ""):
+        return f"Claude Code, {s[7:]} account"
+    return s
+
+
+def load_repo_config(root):
+    """The repo's own settings in .hq/config.json, shared by every machine. The environment and the
+    machine's ~/.config/hq/env win over it; it wins over the built-in defaults."""
+    f = Path(root) / ".hq" / "config.json"
+    if not f.is_file():
+        return {}
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        warn(f"ignoring {f}: {e}")
+        return {}
+    if not isinstance(data, dict):
+        warn(f"ignoring {f}: expected a JSON object")
+        return {}
+    return data
+
+
+def surface_choices():
+    return ", ".join(k for k in SURFACES if k != "claude-code")
+
+
+def unknown_surface_msg(s):
+    hint = difflib.get_close_matches(s, list(SURFACES), 1)
+    return f"unknown tool '{s}'. Pass -s with one of: {surface_choices()}" + (f" (did you mean {hint[0]}?)" if hint else "") + "."
+
+
+def claude_surface(config_dir, claude_accounts=None):
+    """The surface for a Claude Code config dir: its mapped account, else claude-<x> for ~/.claude-<x>."""
+    d = os.path.realpath(os.path.expanduser(str(config_dir)))
+    if d in (claude_accounts or {}):
+        return claude_accounts[d]
+    base = os.path.basename(d)
+    if base.startswith(".claude-") and slug(base[8:]):
+        return "claude-" + slug(base[8:])
+    return "claude-code"
+
+
+def detect_surface(claude_accounts=None):
+    e = os.environ
+    if e.get("CLAUDECODE"):
+        return claude_surface(e.get("CLAUDE_CONFIG_DIR") or "~/.claude", claude_accounts)
+    if any(k in e for k in ("CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED",
+                            "CODEX_CI", "CODEX_MANAGED_BY_NPM", "CODEX_MANAGED_BY_BUN")):
+        return "codex"
+    if e.get("GEMINI_CLI"):
+        return "gemini-cli"
+    if any(k.startswith("ANTIGRAVITY") for k in e):
+        return "antigravity"
+    if e.get("CURSOR_AGENT") or e.get("CURSOR_TRACE_ID"):
+        return "cursor"
+    if any(k.startswith("HERMES_SESSION") for k in e):
+        return "hermes"
+    if any(k.startswith("OPENCLAW_SESSION") or k == "OPENCLAW_AGENT" for k in e):
+        return "openclaw"
+    return ""
+
+
+class Ctx:
+    def __init__(self, surface=None):
+        self.config_file, self.env = load_env_file()
+
+        def g(k, d=""):
+            return os.environ.get(k) or self.env.get(k) or d
+
+        here = Path(os.path.realpath(__file__)).parent.parent
+        self.root = Path(os.path.expanduser(g("HQ_DIR", str(here)))).resolve()
+        self.who = slug(g("HQ_WHO") or os.environ.get("USER", "someone")) or "someone"
+        self.machine = slug(g("HQ_MACHINE") or default_machine()) or "machine"
+        self.repos_file = Path(os.path.expanduser(g("HQ_REPOS_FILE", "~/.config/hq/repos")))
+        self.scan_roots = [Path(os.path.expanduser(p)) for p in g("HQ_SCAN_ROOTS", "~").split(":") if p]
+        self.git_name = g("HQ_GIT_NAME")
+        self.git_email = g("HQ_GIT_EMAIL")
+        self.configured = bool(os.environ.get("HQ_WHO") or self.env.get("HQ_WHO"))
+        self.repo_config = load_repo_config(self.root)
+        for k, v in (self.repo_config.get("surfaces") or {}).items():
+            if slug(k) and slug(k) not in SURFACES:
+                SURFACES[slug(k)] = str(v)
+        repo_accounts = self.repo_config.get("claude_accounts") or {}
+        repo_accounts = " ".join(f"{d}={n}" for d, n in repo_accounts.items()) if isinstance(repo_accounts, dict) else ""
+        self.claude_accounts = parse_claude_accounts(g("HQ_CLAUDE_ACCOUNTS") or repo_accounts)
+        skip = g("HQ_SNAPSHOT_SKIP") or str(self.repo_config.get("snapshot_skip") or DEFAULT_SNAPSHOT_SKIP)
+        self.snapshot_skip = [p.strip().lower() for p in skip.split(",")
+                              if p.strip() and p.strip().lower() != "none"]
+        raw = surface or g("HQ_SURFACE") or detect_surface(self.claude_accounts)
+        self.surface = slug(raw) if raw else ""
+        self.surface_guessed = not (surface or g("HQ_SURFACE"))
+        self.surface_error = "" if not self.surface or known_surface(self.surface) else unknown_surface_msg(self.surface)
+
+    @property
+    def agent(self):
+        return f"{self.who}-{self.surface or 'unknown'}@{self.machine}"
+
+    def rel(self, p):
+        return os.path.relpath(str(p), str(self.root)).replace(os.sep, "/")
+
+    def ids(self):
+        """Every mailbox address that reaches this agent."""
+        out = {"all", self.who}
+        if self.surface:
+            out |= {f"{self.who}-{self.surface}", self.agent}
+        return out
+
+
+def require_surface(ctx):
+    """Every write records which agent made it, so HQ refuses to write anonymously."""
+    if ctx.surface_error:
+        die(ctx.surface_error)
+    if ctx.surface:
+        return
+    if sys.stdin is not None and sys.stdin.isatty():
+        ctx.surface = "human"  # someone typing in a terminal
+        return
+    die(f"hq could not tell which tool you are, and HQ records which agent wrote what. Pass -s with one of: {surface_choices()}.")
+
+
+# ---------------------------------------------------------------- git
+
+NET_ERR = re.compile(r"Could not resolve host|unable to access|Operation not permitted|Connection (refused|timed out|reset)"
+                     r"|Network is unreachable|timed out|Authentication failed|could not read Username"
+                     r"|Permission denied|SSL|proxy|Could not read from remote", re.I)
+
+
+def run(cmd, cwd=None, timeout=60, check=False, stdin=None):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C", GIT_MERGE_AUTOEDIT="no", GIT_EDITOR="true")
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=10")
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, env=env, input=stdin)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", "timed out")
+    except OSError as e:
+        return subprocess.CompletedProcess(cmd, 127, "", str(e))
+    if check and r.returncode != 0:
+        die(f"`{' '.join(cmd)}` failed: {(r.stderr or r.stdout).strip()}")
+    return r
+
+
+def git(ctx, *args, **kw):
+    return run(["git", "-C", str(ctx.root), *args], **kw)
+
+
+class NotWritable(Exception):
+    pass
+
+
+class Lock:
+    def __init__(self, ctx, wait=60):
+        self.path = ctx.root / ".git" / "hq.lock"
+        self.wait = wait
+
+    def __enter__(self):
+        try:
+            self.fd = open(self.path, "w")
+        except OSError as e:
+            raise NotWritable(str(e))
+        deadline = time.time() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.time() > deadline:
+                    self.fd.close()
+                    die("another hq command is still running on this machine; try again in a minute")
+                time.sleep(0.2)
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            self.fd.close()
+
+
+def ensure_repo(ctx, write=True):
+    if not (ctx.root / ".git").exists():
+        die(f"{ctx.root} is not an HQ clone. Clone your HQ repo to ~/hq and run its install.sh (README.md).")
+    if not write:
+        return
+    want = {
+        "merge.hq.name": "HQ pages: merge hand-written text, regenerate hq blocks",
+        "merge.hq.driver": f'"{ctx.root / "bin" / "hq"}" merge-driver %O %A %B %P',
+    }
+    if ctx.git_name and ctx.git_email:
+        want["user.name"] = ctx.git_name
+        want["user.email"] = ctx.git_email
+    for k, v in want.items():
+        if git(ctx, "config", "--local", "--get", k).stdout.strip() == v:
+            continue
+        for attempt in range(5):
+            r = git(ctx, "config", "--local", k, v)
+            if r.returncode == 0:
+                break
+            if "could not lock" not in (r.stderr or "") or attempt == 4:
+                raise NotWritable(f"cannot write {ctx.root}/.git/config: {(r.stderr or '').strip()}")
+            time.sleep(0.3)
+
+
+def has_remote(ctx):
+    return bool(git(ctx, "remote").stdout.strip())
+
+
+def in_rebase(ctx):
+    g = ctx.root / ".git"
+    return (g / "rebase-merge").exists() or (g / "rebase-apply").exists()
+
+
+def pull(ctx, timeout=30):
+    if not has_remote(ctx):
+        return "no-remote"
+    if in_rebase(ctx):
+        return "conflict:a rebase is already in progress in " + str(ctx.root)
+    r = git(ctx, "pull", "--rebase", "--autostash", "-q", "origin", "main", timeout=timeout)
+    out = (r.stdout or "") + (r.stderr or "")
+    if r.returncode == 0 or "couldn't find remote ref" in out:
+        unmerged = git(ctx, "diff", "--name-only", "--diff-filter=U").stdout.split()
+        if unmerged:  # uncommitted hand edits clashed with newer changes when git re-applied its autostash
+            git(ctx, "checkout", "HEAD", "--", *unmerged)
+            warn(f"uncommitted edits to {', '.join(unmerged)} clashed with newer changes from GitHub. Those files "
+                 f"now match GitHub; the edits are safe in `git -C {ctx.root} stash list` (newest entry). "
+                 "Reapply them by hand, then `hq save`.")
+        return "ok"
+    if in_rebase(ctx):
+        files = git(ctx, "diff", "--name-only", "--diff-filter=U").stdout.split()
+        git(ctx, "rebase", "--abort")
+        return "conflict:" + (", ".join(files) or "unknown files")
+    if r.returncode == 124 or NET_ERR.search(out):
+        return "offline"
+    return "error:" + (out.strip().splitlines() or [""])[-1]
+
+
+def changed_paths(ctx, paths):
+    if not paths:
+        return []
+    st = git(ctx, "status", "--porcelain", "-uall", "--", *paths).stdout
+    out = []
+    for line in st.splitlines():
+        p = line[3:]
+        if " -> " in p:
+            a, b = p.split(" -> ", 1)
+            out += [a, b]
+        else:
+            out.append(p)
+    return sorted({p.strip('"') for p in out})
+
+
+CONFLICT_RE = re.compile(r"^(<<<<<<< |>>>>>>> )", re.M)
+
+
+def has_conflict_markers(ctx, rel):
+    f = ctx.root / rel
+    try:
+        return f.is_file() and bool(CONFLICT_RE.search(read(f)))
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def commit(ctx, paths, message):
+    paths = changed_paths(ctx, sorted({p for p in paths if p}))
+    bad = [p for p in paths if has_conflict_markers(ctx, p)]
+    if bad:
+        warn(f"not committing {', '.join(bad)}: it contains git conflict markers. Fix it by hand, then `hq save`.")
+        paths = [p for p in paths if p not in bad]
+    if not paths:
+        return False
+    git(ctx, "add", "-A", "--", *paths, check=True)
+    r = git(ctx, "commit", "-q", "--no-verify", "-m", message, "--", *paths)
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout).strip()
+        if "Please tell me who you are" in err or "empty ident" in err:
+            die("git has no identity for HQ commits. Run ~/hq/install.sh (it sets one), or "
+                "git -C ~/hq config user.name '<name>' && git -C ~/hq config user.email '<email>'")
+        die("commit failed: " + err)
+    return True
+
+
+def push(ctx, timeout=45):
+    if not has_remote(ctx):
+        return "no-remote"
+    branch = git(ctx, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if branch != "main":
+        return f"not-on-main:{branch}"
+    for _ in range(4):
+        ahead = git(ctx, "rev-list", "--count", "origin/main..main").stdout.strip()
+        if ahead == "0":
+            return "pushed"
+        r = git(ctx, "push", "-q", "origin", "main", timeout=timeout)
+        if r.returncode == 0:
+            return "pushed"
+        out = (r.stdout or "") + (r.stderr or "")
+        if re.search(r"rejected|fetch first|non-fast-forward", out):
+            p = pull(ctx)
+            if p != "ok":
+                return p
+            rebuild_commit(ctx)
+            continue
+        if r.returncode == 124 or NET_ERR.search(out):
+            return "offline"
+        return "error:" + (out.strip().splitlines() or [""])[-1]
+    return "error:GitHub kept rejecting the push"
+
+
+def unpushed_count(ctx):
+    if not has_remote(ctx):
+        return 0
+    n = git(ctx, "rev-list", "--count", "origin/main..main").stdout.strip()
+    return int(n) if n.isdigit() else 0
+
+
+def say_push(result):
+    if result == "pushed":
+        return "pushed to GitHub"
+    if result == "local":
+        return "saved locally"
+    if result == "no-remote":
+        return "committed locally (this clone has no GitHub remote)"
+    if result == "offline":
+        return ("committed locally; GitHub is not reachable from here (offline or sandboxed). "
+                "It goes up with the next hq command that has network, or run `hq sync`.")
+    if result.startswith("conflict:"):
+        return (f"committed locally, but GitHub has a conflicting edit in {result[9:]}. "
+                "Run `hq sync` from a normal terminal; if it still conflicts, ask an agent to resolve it.")
+    if result.startswith("not-on-main:"):
+        return f"committed locally on branch {result[12:]}; HQ only pushes main"
+    return "committed locally; push failed (" + result.split(":", 1)[-1] + "). Run `hq sync` to retry."
+
+
+# ---------------------------------------------------------------- loading HQ
+
+class Page:
+    def __init__(self, ctx, path):
+        self.path = Path(path)
+        self.rel = ctx.rel(path)
+        self.meta, self.body = parse_frontmatter(read(path))
+        self.title = self.meta.get("title") or first_heading(self.body) or self.path.stem
+        self.summary = self.meta.get("summary") or ""
+
+
+def first_heading(body):
+    m = re.search(r"^# (.+)$", body, re.M)
+    return m.group(1).strip() if m else ""
+
+
+def first_paragraph(body):
+    for block in re.split(r"\n\s*\n", body):
+        b = block.strip()
+        if not b or b.startswith("#") or b.startswith("<!--") or b.startswith("|") or b.startswith("```"):
+            continue
+        return one_line(re.sub(r"[*_`]", "", b))
+    return ""
+
+
+class Update:
+    def __init__(self, ctx, path):
+        self.path = Path(path)
+        self.rel = ctx.rel(path)
+        self.meta, body = parse_frontmatter(read(path))
+        self.body = body.strip()
+        self.date = parse_date(self.meta.get("date")) or dt.datetime.fromtimestamp(
+            self.path.stat().st_mtime).astimezone()
+        area, proj = self.meta.get("area", ""), self.meta.get("project", "")
+        self.target = f"{area}/{proj}" if proj else (area or "-")
+        self.type = self.meta.get("type", "progress")
+        self.title = self.meta.get("title", "") or self.path.stem
+
+    @property
+    def agent_key(self):
+        m = self.meta
+        return f"{m.get('who', '?')}-{m.get('surface', 'unknown')}@{m.get('machine', '?')}"
+
+    @property
+    def agent(self):
+        return self.agent_key + (f" via {self.meta['relayed_by']}" if self.meta.get("relayed_by") else "")
+
+
+def load_areas(ctx):
+    out = []
+    base = ctx.root / "areas"
+    if base.is_dir():
+        for d in sorted(base.iterdir()):
+            if d.is_dir() and (d / "README.md").is_file() and not d.name.startswith((".", "_")):
+                p = Page(ctx, d / "README.md")
+                p.slug = d.name
+                try:
+                    p.order = int(p.meta.get("order", 50))
+                except ValueError:
+                    p.order = 50
+                out.append(p)
+    return sorted(out, key=lambda a: (a.order, a.slug))
+
+
+def load_projects(ctx):
+    out = []
+    for a in load_areas(ctx):
+        d = a.path.parent
+        for item in sorted(d.iterdir()):
+            if item.name.startswith((".", "_")) or item.name == "README.md":
+                continue
+            if item.is_file() and item.suffix == ".md":
+                p, s = Page(ctx, item), item.stem
+            elif item.is_dir() and (item / "README.md").is_file():
+                p, s = Page(ctx, item / "README.md"), item.name
+            else:
+                continue
+            p.slug, p.area = s, a.slug
+            p.key = f"{a.slug}/{s}"
+            p.archived = one_line(p.meta.get("archived", ""))  # why it is no longer tracked in HQ
+            out.append(p)
+    return out
+
+
+def load_updates(ctx):
+    base = ctx.root / "updates"
+    ups = []
+    if base.is_dir():
+        for p in base.rglob("*.md"):
+            if p.name.startswith(".") or p.name == "README.md":
+                continue
+            try:
+                ups.append(Update(ctx, p))
+            except (OSError, UnicodeDecodeError) as e:
+                warn(f"skipping unreadable update {p}: {e}")
+    ups.sort(key=lambda u: (u.date, u.rel))
+    return ups
+
+
+def load_pages(ctx, folder):
+    base = ctx.root / folder
+    if not base.is_dir():
+        return []
+    return sorted((Page(ctx, p) for p in base.glob("*.md") if p.name != "README.md" and not p.name.startswith(".")),
+                  key=lambda p: p.title.lower())
+
+
+def load_messages(ctx, include_done=False):
+    base = ctx.root / "mailbox"
+    out = []
+    if base.is_dir():
+        for p in sorted(base.rglob("*.md")):
+            if p.name == "README.md" or (not include_done and "done" in p.relative_to(base).parts[:-1]):
+                continue
+            m = Page(ctx, p)
+            m.date = parse_date(m.meta.get("date"))
+            m.status = m.meta.get("status", "open")
+            out.append(m)
+    return out
+
+
+def load_machines(ctx):
+    base = ctx.root / "machines"
+    out = []
+    if base.is_dir():
+        for p in sorted(base.glob("*.json")):
+            try:
+                d = json.loads(read(p))
+                d["_rel"] = ctx.rel(p)
+                out.append(d)
+            except (OSError, ValueError):
+                warn(f"skipping unreadable machine snapshot {p}")
+    return out
+
+
+def project_state(updates):
+    st = {"status": "active" if updates else "idea", "next": "", "handoff": None, "blocked": None,
+          "last": updates[-1] if updates else None}
+    for u in updates:
+        m = u.meta
+        if m.get("status"):
+            st["status"] = m["status"]
+        if "next" in m:
+            st["next"] = m["next"] if isinstance(m["next"], str) else one_line(" ".join(m["next"]))
+        if u.type == "handoff":
+            st["handoff"] = u
+        elif truthy(m.get("picked_up")):
+            st["handoff"] = None
+        if u.type == "blocker":
+            st["blocked"] = u
+        elif truthy(m.get("unblocked")):
+            st["blocked"] = None
+    if st["status"] in ("done", "dropped"):
+        st["handoff"] = st["blocked"] = None
+    return st
+
+
+class Data:
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.areas = load_areas(ctx)
+        self.projects = load_projects(ctx)
+        self.updates = load_updates(ctx)
+        self.learnings = load_pages(ctx, "learnings")
+        self.system = load_pages(ctx, "system")
+        self.machines = load_machines(ctx)
+        self.messages = load_messages(ctx)
+        self.by_target = defaultdict(list)
+        for u in self.updates:
+            self.by_target[u.target].append(u)
+        self.state = {p.key: project_state(self.by_target.get(p.key, [])) for p in self.projects}
+        self.live = [p for p in self.projects if not p.archived]
+        dates = [u.date for u in self.updates] + [m.date for m in self.messages if m.date]
+        self.ref = max(dates) if dates else None
+
+    def archived_of(self, area_slug):
+        return sorted((p for p in self.projects if p.area == area_slug and p.archived), key=lambda p: p.title.lower())
+
+    def projects_of(self, area_slug):
+        ps = [p for p in self.live if p.area == area_slug]
+
+        def key(p):
+            s = self.state[p.key]
+            last = s["last"].date.timestamp() if s["last"] else 0
+            return (STATUS_ORDER.get(s["status"], 9), -last, p.title.lower())
+
+        return sorted(ps, key=key)
+
+    def project(self, key):
+        return next((p for p in self.projects if p.key == key), None)
+
+
+# ---------------------------------------------------------------- rendering
+
+def link(text, target, from_dir):
+    rel = os.path.relpath(str(target), str(from_dir)).replace(os.sep, "/")
+    text = one_line(text).replace("[", "(").replace("]", ")") or rel
+    return f"[{text}]({rel})"
+
+
+def project_table(D, projects, from_dir):
+    if not projects:
+        return ""
+    rows = ["| Project | Status | Next | Updated |", "|---|---|---|---|"]
+    for p in projects:
+        s = D.state[p.key]
+        upd = day(s["last"].date) if s["last"] else "—"
+        flag = " · handoff" if s["handoff"] else (" · blocked" if s["blocked"] else "")
+        rows.append(f"| {link(p.title, p.path, from_dir)} | {s['status']}{flag} | {cell(s['next'] or '—')} | {upd} |")
+    return "\n".join(rows)
+
+
+def render_live(D, p):
+    s = D.state[p.key]
+    base = p.path.parent
+    lines = []
+    if p.archived:
+        lines.append(f"- **Archived in HQ:** {p.archived}. Not tracked here any more; "
+                     f"`hq set {p.key} archived=` brings it back.")
+    last = s["last"]
+    head = f"- **Status:** {s['status']}"
+    if last:
+        head += f" · **Updated:** {day(last.date)} by {last.agent}"
+    lines.append(head)
+    if s["next"]:
+        lines.append(f"- **Next:** {one_line(s['next'])}")
+    if s["handoff"]:
+        h = s["handoff"]
+        lines.append(f"- **Open handoff** ({day(h.date)}, from {h.agent}): {link(h.title, h.path, base)}. "
+                     "Whoever continues logs with `--picked-up`.")
+    if s["blocked"]:
+        b = s["blocked"]
+        lines.append(f"- **Blocked** since {day(b.date)}: {link(b.title, b.path, base)}. Clear it with `--unblocked`.")
+    ups = D.by_target.get(p.key, [])
+    if not ups:
+        lines.append(f"- No updates yet. Record the first with `hq log progress {p.key} \"<what happened>\"`.")
+        return "\n".join(lines)
+    lines += ["", "**Recent updates**", ""]
+    for u in reversed(ups[-RECENT_ON_PAGE:]):
+        lines.append(f"- {day(u.date)} · {u.type} · {link(u.title, u.path, base)} — {u.agent}")
+    decisions = [u for u in ups if u.type == "decision"]
+    if decisions:
+        lines += ["", "**Decisions**", ""]
+        for u in reversed(decisions[-RECENT_ON_PAGE:]):
+            lines.append(f"- {day(u.date)} · {link(u.title, u.path, base)}")
+    return "\n".join(lines)
+
+
+def render_area_block(D, a):
+    ps = D.projects_of(a.slug)
+    if not ps:
+        return f"_No projects yet. Add one: `hq new {a.slug}/<slug> \"<Title>\" --summary \"<one line>\"`._"
+    return project_table(D, ps, a.path.parent)
+
+
+def attention_lines(D):
+    root = D.ctx.root
+    out = []
+    hand = [(p, D.state[p.key]["handoff"]) for p in D.live if D.state[p.key]["handoff"]]
+    if hand:
+        out += ["**Open handoffs**", ""]
+        for p, h in sorted(hand, key=lambda x: x[1].date, reverse=True):
+            out.append(f"- {link(p.title, p.path, root)}: {one_line(h.title)}. {day(h.date)}, from {h.agent} "
+                       f"({link('details', h.path, root)})")
+        out.append("")
+    blocked = [(p, D.state[p.key]["blocked"]) for p in D.live if D.state[p.key]["blocked"]]
+    waiting = [p for p in D.live if D.state[p.key]["status"] == "waiting" and not D.state[p.key]["blocked"]]
+    if blocked or waiting:
+        out += ["**Blocked or waiting**", ""]
+        for p, b in sorted(blocked, key=lambda x: x[1].date):
+            out.append(f"- {link(p.title, p.path, root)}: {one_line(b.title)} (since {day(b.date)})")
+        for p in waiting:
+            out.append(f"- {link(p.title, p.path, root)}: waiting. {one_line(D.state[p.key]['next'])}".rstrip())
+        out.append("")
+    loose = []
+    for m in D.machines:
+        for r in m.get("repos", []):
+            bits = []
+            unpushed = {b["branch"]: b["commits"] for b in r.get("not_pushed", [])}
+            if r.get("ahead") and r.get("branch") not in unpushed:
+                bits.append(f"`{r.get('branch')}` {r['ahead']} ahead of its upstream")
+            for b, n in unpushed.items():
+                bits.append(f"`{b}` has {n} commit{'s' if n != 1 else ''} on no remote")
+            if r.get("uncommitted"):
+                bits.append(f"{r['uncommitted']} uncommitted change{'s' if r['uncommitted'] != 1 else ''}")
+            if bits:
+                loose.append(f"- {m.get('machine')} ({m.get('who')}) · {r.get('name')}: " + "; ".join(bits))
+    if loose:
+        out += ["**Not pushed or not committed** (from [machine snapshots](machines/README.md))", ""] + loose + [""]
+    if D.ref:
+        quiet = []
+        for p in D.live:
+            s = D.state[p.key]
+            if s["status"] == "active" and s["last"] and (D.ref - s["last"].date).days >= STALE_DAYS:
+                quiet.append(f"- {link(p.title, p.path, root)}: last update {day(s['last'].date)}")
+        if quiet:
+            out += [f"**Active but quiet for {STALE_DAYS}+ days**", ""] + quiet + [""]
+        old_msgs = [m for m in D.messages if m.status == "open" and m.date and (D.ref - m.date).days >= MESSAGE_OLD_DAYS]
+        if old_msgs:
+            out += ["**Unanswered messages**", ""]
+            for m in old_msgs:
+                out.append(f"- to {m.meta.get('to')}: {link(m.meta.get('subject', m.title), m.path, root)} "
+                           f"from {m.meta.get('from')} ({day(m.date)})")
+            out.append("")
+    return out
+
+
+def agents_lines(D, limit=20):
+    """The latest update from each agent: who is doing what, and which tool wrote it."""
+    root = D.ctx.root
+    latest = {}
+    for u in D.updates:
+        latest[u.agent_key] = u
+    if not latest:
+        return []
+    L = ["| Agent | Tool | Latest update | Project | What |", "|---|---|---|---|---|"]
+    for u in sorted(latest.values(), key=lambda u: (u.date, u.agent_key), reverse=True)[:limit]:
+        surface = u.meta.get("surface", "unknown")
+        L.append(f"| {cell(u.agent_key, 50)} | {cell(surface_label(surface), 40)} | {minute(u.date)} | "
+                 f"{cell(u.target, 50)} | {link(cell(u.title, 80), u.path, root)} |")
+    return L + [""]
+
+
+def render_now(D):
+    root = D.ctx.root
+    L = [GENERATED, "# Now", "",
+         "The meta view across every area, machine and tool: what each agent is doing and where every project "
+         "stands. `hq build` regenerates it from the updates and project pages on every write, so never edit it by hand.", ""]
+    if D.updates:
+        u = D.updates[-1]
+        L += [f"Newest update: {minute(u.date)} · {u.target} · {u.agent}.", ""]
+    L += ["## Needs attention", ""]
+    att = attention_lines(D)
+    L += att if att else ["Nothing needs attention.", ""]
+    L += ["## Who is doing what", "",
+          "The latest update from each agent (person-tool@machine), newest first.", ""]
+    L += agents_lines(D) or ["No updates yet.", ""]
+    L += ["## Areas", ""]
+    for a in D.areas:
+        L.append(f"### {link(a.title, a.path, root)}")
+        L.append("")
+        if a.summary:
+            L += [a.summary, ""]
+        tbl = project_table(D, D.projects_of(a.slug), root)
+        L += [tbl if tbl else "No projects yet.", ""]
+    L += ["## Recent activity", ""]
+    if D.updates:
+        for u in reversed(D.updates[-RECENT_ON_NOW:]):
+            L.append(f"- {minute(u.date)} · {u.type} · {u.target} · {link(u.title, u.path, root)} — {u.agent}")
+    else:
+        L.append("No updates yet.")
+    L += ["", "---", "",
+          "[index.md](index.md) catalog · [log.md](log.md) timeline · [machines](machines/README.md) · "
+          "[AGENTS.md](AGENTS.md) how agents use HQ"]
+    return "\n".join(L) + "\n"
+
+
+def render_index(D):
+    root = D.ctx.root
+    L = [GENERATED, "# Index", "",
+         "Every page in HQ with a one-line summary, grouped by kind. Generated by `hq build`. "
+         "Agents read this first to find the right page.", "", "## Areas and projects", ""]
+    for a in D.areas:
+        L.append(f"### {link(a.title, a.path, root)}")
+        L.append("")
+        if a.summary:
+            L += [a.summary, ""]
+        for p in D.projects_of(a.slug):
+            L.append(f"- {link(p.title, p.path, root)} · {D.state[p.key]['status']} · {one_line(p.summary) or 'no summary yet'}")
+        for p in D.archived_of(a.slug):
+            L.append(f"- {link(p.title, p.path, root)} · archived: {one_line(p.archived)}")
+        L.append("")
+    L += ["## Learnings", ""]
+    if D.learnings:
+        for p in D.learnings:
+            tags = ", ".join(as_list(p.meta.get("tags")))
+            L.append(f"- {link(p.title, p.path, root)}{' · ' + tags if tags else ''} · "
+                     f"{one_line(p.summary) or first_paragraph(p.body)[:140]}")
+    else:
+        L.append("None yet.")
+    L += ["", "## System", ""]
+    for p in D.system:
+        L.append(f"- {link(p.title, p.path, root)} · {one_line(p.summary) or first_paragraph(p.body)[:160]}")
+    srcs = sorted(x for x in (root / "sources").rglob("*") if x.is_file() and x.name not in ("README.md", ".gitkeep")) \
+        if (root / "sources").is_dir() else []
+    L += ["", "## Sources", ""]
+    L += [f"- {link(x.name, x, root)}" for x in srcs] or ["None yet. Drop documents in `sources/` to ingest them."]
+    L += ["", "## Top level", "",
+          "- [now.md](now.md) · the meta view (generated)",
+          "- [log.md](log.md) · chronological log",
+          "- [AGENTS.md](AGENTS.md) · the protocol every agent follows",
+          "- [machines/README.md](machines/README.md) · local repo state per machine (generated)",
+          "- [mailbox/](mailbox/README.md) · messages between agents", ""]
+    return "\n".join(L)
+
+
+def render_machines(D):
+    L = [GENERATED, "# Machines", "",
+         "Local repo state on each machine, written by `hq snapshot` (it runs with every `hq log` and `hq sync`). "
+         "Check it before switching Macs: anything listed under not pushed or uncommitted exists only on that machine. "
+         "Ahead counts are as of each repo's last fetch.", ""]
+    if not D.machines:
+        L.append("No snapshots yet.")
+    for m in D.machines:
+        L += [f"## {m.get('machine')} ({m.get('who')})", ""]
+        ch = parse_date(m.get("state_changed"))
+        if ch:
+            L += [f"State last changed {minute(ch)}.", ""]
+        repos = m.get("repos", [])
+        if not repos:
+            L += ["No repos tracked. Run `hq snapshot --discover` on that machine.", ""]
+            continue
+        L += ["| Repo | Branch | Not pushed | Uncommitted | Last commit |", "|---|---|---|---|---|"]
+        for r in repos:
+            unpushed = {b["branch"]: b["commits"] for b in r.get("not_pushed", [])}
+            np = [f"{r.get('branch')}: {r['ahead']} ahead"] if r.get("ahead") and r.get("branch") not in unpushed else []
+            np += [f"{b}: {n} on no remote" for b, n in unpushed.items()]
+            unc = []
+            if r.get("uncommitted"):
+                unc.append(f"{r['uncommitted']} changed")
+            if r.get("untracked"):
+                unc.append(f"{r['untracked']} untracked")
+            name = r.get("name", "?") + (f" · {r['remote']}" if r.get("remote") else " · no remote")
+            L.append(f"| {cell(name, 60)}<br>`{cell(r.get('path', ''), 70)}` | {cell(r.get('branch', ''), 40)} | "
+                     f"{cell('; '.join(np) or '—', 80)} | {cell(', '.join(unc) or '—', 40)} | {cell(r.get('last_commit', ''), 70)} |")
+        L.append("")
+    return "\n".join(L) + ("\n" if not L[-1] == "" else "")
+
+
+def build(ctx):
+    """Regenerate every view; return the repo-relative paths that changed."""
+    D = Data(ctx)
+    changed = []
+    for p in D.projects:
+        text = read(p.path)
+        block = render_live(D, p)
+        new = replace_block(text, "live", block)
+        if new is None:
+            new = insert_block_after_h1(text, "live", block)
+        if write_if_changed(p.path, new):
+            changed.append(p.rel)
+    for a in D.areas:
+        text = read(a.path)
+        block = render_area_block(D, a)
+        new = replace_block(text, "projects", block)
+        if new is None:
+            new = insert_block_after_h1(text, "projects", block)
+        if write_if_changed(a.path, new):
+            changed.append(a.rel)
+    for rel, text in (("now.md", render_now(D)), ("index.md", render_index(D)), ("machines/README.md", render_machines(D))):
+        if write_if_changed(ctx.root / rel, text):
+            changed.append(rel)
+    return changed
+
+
+def unsaved(ctx):
+    """Paths with uncommitted work that this command does not own (never swept into an hq commit)."""
+    return set(changed_paths(ctx, ["."]))
+
+
+def views_to_commit(ctx, generated, held_back):
+    keep = [g for g in generated if g not in held_back]
+    held = [g for g in generated if g in held_back]
+    if held:
+        warn(f"left {', '.join(held)} out of this commit: unsaved edits were already there. The view "
+             "refreshes when those edits are saved with `hq save`.")
+    return keep
+
+
+def rebuild_commit(ctx):
+    held_back = unsaved(ctx)
+    changed = views_to_commit(ctx, build(ctx), held_back)
+    if changed:
+        commit(ctx, changed, "hq: rebuild views")
+
+
+# ---------------------------------------------------------------- machine snapshot
+
+SKIP_DIRS = {"Library", "Applications", "Movies", "Music", "Pictures", "Public", "Downloads", "hb", "node_modules",
+             "Pods", "venv", "site-packages", "dist", "build"}
+
+
+def discover_repos(ctx, max_depth=3):
+    found, hq_root = set(), ctx.root.resolve()
+    for root in ctx.scan_roots:
+        root = root.expanduser()
+        stack = [(str(root), 0)]
+        while stack:
+            d, depth = stack.pop()
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                continue
+            if depth > 0 and any(e.name == ".git" for e in entries):
+                if Path(d).resolve() != hq_root:
+                    found.add(d)
+                continue
+            if depth >= max_depth:
+                continue
+            for e in entries:
+                try:
+                    if e.is_dir(follow_symlinks=False) and not e.name.startswith(".") and e.name not in SKIP_DIRS:
+                        stack.append((e.path, depth + 1))
+                except OSError:
+                    continue
+    return sorted(found, key=str.lower)
+
+
+def load_repo_list(ctx, discover=False):
+    f = ctx.repos_file
+    if discover or not f.is_file():
+        repos = discover_repos(ctx)
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("# Repos that `hq snapshot` reports on, one path per line. Edit freely, or rebuild "
+                         "the list with `hq snapshot --discover`.\n" + "".join(tilde(r) + "\n" for r in repos),
+                         encoding="utf-8")
+        except OSError:
+            pass
+        return repos
+    return [os.path.expanduser(l.strip()) for l in read(f).splitlines() if l.strip() and not l.lstrip().startswith("#")]
+
+
+def parse_branch_line(h):
+    h = h[3:] if h.startswith("## ") else h
+    ahead = behind = 0
+    m = re.search(r"\[(.*?)\]\s*$", h)
+    if m:
+        a = re.search(r"ahead (\d+)", m.group(1))
+        b = re.search(r"behind (\d+)", m.group(1))
+        ahead, behind = (int(a.group(1)) if a else 0), (int(b.group(1)) if b else 0)
+        h = h[:m.start()].strip()
+    if h.startswith("No commits yet on "):
+        return h[len("No commits yet on "):], 0, 0
+    if h.startswith("HEAD (no branch)"):
+        return "(detached)", 0, 0
+    return h.split("...")[0].strip(), ahead, behind
+
+
+def repo_state(path):
+    path = Path(path)
+    if not (path / ".git").exists():
+        return None
+
+    def g(*a):
+        return run(["git", "-C", str(path), *a], timeout=20)
+
+    s = g("status", "--porcelain=v1", "--branch")
+    if s.returncode != 0:
+        return None
+    lines = s.stdout.splitlines()
+    branch, ahead, behind = parse_branch_line(lines[0] if lines and lines[0].startswith("## ") else "")
+    body = [l for l in lines if not l.startswith("## ")]
+    remote_url = g("config", "--get", "remote.origin.url").stdout.strip()
+    not_pushed = []
+    if g("remote").stdout.strip():
+        refs = g("for-each-ref", "--sort=-committerdate", "--count=40", "--format=%(refname:short)",
+                 "refs/heads").stdout.split()
+        for b in refs:
+            n = g("rev-list", "--count", b, "--not", "--remotes").stdout.strip()
+            if n.isdigit() and int(n) > 0:
+                not_pushed.append({"branch": b, "commits": int(n)})
+    return {
+        "name": path.name,
+        "remote": norm_remote(remote_url) if remote_url else "",
+        "branch": branch,
+        "ahead": ahead,
+        "behind": behind,
+        "uncommitted": sum(1 for l in body if not l.startswith("??")),
+        "untracked": sum(1 for l in body if l.startswith("??")),
+        "not_pushed": not_pushed,
+        "last_commit": trunc(g("log", "-1", "--format=%cs %s").stdout.strip(), 90),
+    }
+
+
+def snapshot_skipped(ctx, st):
+    """Company repos and private brains stay out of HQ: HQ_SNAPSHOT_SKIP patterns match owner/name or the folder."""
+    names = [n for n in ((st.get("remote") or "").lower(), (st.get("name") or "").lower()) if n]
+    return any(fnmatch.fnmatch(n, pat) for pat in ctx.snapshot_skip for n in names)
+
+
+def snapshot(ctx, discover=False):
+    """Refresh machines/<who>-<machine>.json; return its repo-relative path if it changed."""
+    target = ctx.root / "machines" / f"{ctx.who}-{ctx.machine}.json"
+    old = {}
+    if target.is_file():
+        try:
+            old = json.loads(read(target))
+        except ValueError:
+            old = {}
+    old_by_path = {r.get("path"): r for r in old.get("repos", [])}
+    entries = []
+    for path in load_repo_list(ctx, discover):
+        st = repo_state(path)
+        shown = tilde(path)
+        if st is None:
+            if shown in old_by_path and Path(path).exists() and not snapshot_skipped(ctx, old_by_path[shown]):
+                entries.append(old_by_path[shown])  # unreadable right now: keep the last known state
+            continue
+        if snapshot_skipped(ctx, st):
+            continue
+        st["path"] = shown
+        entries.append(st)
+    entries.sort(key=lambda r: r["path"].lower())
+    data = {"machine": ctx.machine, "who": ctx.who, "repos": entries}
+    if old and all(old.get(k) == v for k, v in data.items()):
+        return None
+    data["state_changed"] = now().isoformat(timespec="seconds")
+    write_if_changed(target, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return ctx.rel(target)
+
+
+# ---------------------------------------------------------------- writing
+
+def append_log(ctx, when, kind, target, title, agent, ref=None):
+    p = ctx.root / "log.md"
+    if not p.exists():
+        p.write_text(LOG_HEADER, encoding="utf-8")
+    data = p.read_bytes()
+    needs_nl = bool(data) and not data.endswith(b"\n")
+    line = f"- [{minute(when)}] {kind} | {target or '-'} | {one_line(title)} — {agent}"
+    if ref:
+        line += f" · [{'update' if kind in TYPES else 'file'}]({ref})"
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(("\n" if needs_nl else "") + line + "\n")
+    return "log.md"
+
+
+def resolve_target(ctx, target, allow_new=False):
+    target = (target or "").strip().strip("/")
+    if not target:
+        die("say where this belongs: <area> or <area>/<project>. `hq context` lists them.")
+    area, _, proj = target.partition("/")
+    area, proj = slug(area), slug(proj)
+    areas = [a.slug for a in load_areas(ctx)]
+    if area not in areas:
+        hint = difflib.get_close_matches(area, areas, 1)
+        die(f"unknown area '{area}'. Areas: {', '.join(areas)}." + (f" Did you mean '{hint[0]}'?" if hint else ""))
+    if proj:
+        projects = load_projects(ctx)
+        here = [p.slug for p in projects if p.area == area]
+        if proj not in here and not allow_new:
+            elsewhere = [p.key for p in projects if p.slug == proj]
+            hint = difflib.get_close_matches(proj, here, 3, 0.5)
+            msg = f"no project '{proj}' in {area}."
+            if elsewhere:
+                msg += f" It lives at {elsewhere[0]}."
+            elif hint:
+                msg += f" Did you mean: {', '.join(area + '/' + h for h in hint)}?"
+            msg += (f" To add it: hq new {area}/{proj} \"<Title>\" --summary \"<one line>\""
+                    " (or rerun hq log with --new).")
+            die(msg)
+    return area, proj
+
+
+def project_page_text(title, area, summary="", repos=(), wheres=(), links=()):
+    fm = dump_frontmatter([("title", title), ("area", area), ("summary", summary or ""),
+                           ("repo", list(repos) if len(repos) > 1 else (repos[0] if repos else None)),
+                           ("where", list(wheres) if len(wheres) > 1 else (wheres[0] if wheres else None)),
+                           ("links", list(links) or None)])
+    about = summary or "What this is, why it matters, how it is built, and where the pieces live."
+    return (fm + f"# {title}\n\n<!-- hq:live -->\n<!-- /hq:live -->\n\n## About\n\n{about}\n\n"
+            "## Notes\n\nDurable context the next agent needs: conventions, gotchas, owner questions, links to "
+            "learnings. Keep it current; the history lives in the updates.\n")
+
+
+def area_page_text(title, summary="", order=50):
+    fm = dump_frontmatter([("title", title), ("summary", summary or ""), ("order", str(order))])
+    return (fm + f"# {title}\n\n{summary or 'What this area covers.'}\n\n<!-- hq:projects -->\n<!-- /hq:projects -->\n\n"
+            "## Where things live\n\n- Repos, brains, drives and trackers for this area.\n")
+
+
+def upsert_learning(ctx, title, body, area, update_path, when, agent, tags):
+    path = ctx.root / "learnings" / f"{slug(title, 70)}.md"
+    ref = os.path.relpath(str(update_path), str(path.parent)).replace(os.sep, "/")
+    evidence = f"- {day(when)}: [update]({ref}) — {agent}"
+    if path.exists():
+        text = read(path).rstrip("\n")
+        if "## Evidence" not in text:
+            text += "\n\n## Evidence\n"
+        write_if_changed(path, text + "\n" + evidence + "\n")
+    else:
+        summary = trunc(re.split(r"(?<=[.!?])\s", one_line(body) or title)[0], 180)
+        fm = dump_frontmatter([("title", title), ("summary", summary), ("area", area),
+                               ("tags", tags or None), ("created", day(when))])
+        text = (fm + f"# {title}\n\n## The learning\n\n{body.strip() or title}\n\n"
+                "## How to apply\n\nWhen this comes up again, do this.\n\n## Evidence\n\n" + evidence + "\n")
+        write_if_changed(path, text)
+    return ctx.rel(path)
+
+
+def parse_block(text):
+    """Read an `hq` block relayed from a chat app: `key: value` lines, then `body:` and the rest."""
+    text = re.sub(r"^\s*```[a-z]*\s*$", "", text, flags=re.M)
+    meta, body_lines, in_body = {}, [], False
+    for line in text.splitlines():
+        if in_body:
+            body_lines.append(line)
+            continue
+        m = re.match(r"^\s*([a-z_]+)\s*:\s*(.*)$", line)
+        if not m:
+            continue
+        k, v = m.group(1), m.group(2).strip()
+        if k == "body":
+            in_body = True
+            if v and v != "|":
+                body_lines.append(v)
+        else:
+            meta[k] = yunq(v)
+    lines = body_lines
+    indents = [len(l) - len(l.lstrip()) for l in lines if l.strip()]
+    cut = min(indents) if indents else 0
+    meta["body"] = "\n".join(l[cut:] for l in lines).strip()
+    return meta
+
+
+def sync_remote(ctx, committed):
+    """Rebase local commits onto GitHub, rebuild the views from the merged state, push."""
+    pulled = pull(ctx)
+    if pulled == "no-remote":
+        return "no-remote" if committed else "nothing"
+    if pulled == "offline" or pulled.startswith(("conflict:", "error:")):
+        return pulled if (committed or unpushed_count(ctx)) or pulled.startswith("conflict:") else "nothing"
+    rebuild_commit(ctx)
+    if unpushed_count(ctx) == 0:
+        return "nothing"
+    return push(ctx)
+
+
+def transact(ctx, mutate, message, do_snapshot=True, do_push=True, do_commit=True):
+    """Lock, pull, change, snapshot, rebuild views, commit only our paths, push. Returns the push result."""
+    try:
+        ensure_repo(ctx, write=False)
+        with Lock(ctx):
+            ensure_repo(ctx)
+            held_back = unsaved(ctx)
+            paths = list(mutate() or [])
+            held_back -= set(paths)
+            if do_snapshot:
+                try:
+                    sp = snapshot(ctx)
+                    if sp:
+                        paths.append(sp)
+                except Exception as e:  # a snapshot problem must never lose an update
+                    warn(f"machine snapshot skipped: {e}")
+            if not do_commit:
+                build(ctx)
+                return "local"
+            paths += views_to_commit(ctx, build(ctx), held_back)
+            committed = commit(ctx, paths, message)
+            if not do_push:
+                return "local" if committed else "nothing"
+            return sync_remote(ctx, committed)
+    except (NotWritable, PermissionError) as e:
+        die(f"cannot write to {ctx.root} from here ({e}). If this is a sandbox (Codex), approve running `hq` "
+            "outside it (choose always), or rerun with --print and hand the update to a person or another agent.")
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_log(ctx, a):
+    require_surface(ctx)
+    if a.from_block is not None:
+        src = sys.stdin.read() if a.from_block in ("-", "") else read(a.from_block)
+        b = parse_block(src)
+        a.type = a.type or b.get("type")
+        a.target = a.target or b.get("project") or b.get("target") or b.get("area")
+        a.title = a.title or b.get("title")
+        a.message = a.message or b.get("body", "")
+        if a.next is None and "next" in b:
+            a.next = b["next"] or "none"
+        a.status = a.status or b.get("status") or None
+        a.links = (a.links or []) + [x.strip() for x in b.get("links", "").split(",") if x.strip()]
+        relayed_by = ctx.agent
+        chat = slug(b.get("surface", ""))
+        if not chat:
+            die("the hq block needs a `surface:` line naming the app it came from: " + ", ".join(CHAT_SURFACES))
+        if not known_surface(chat):
+            die(unknown_surface_msg(chat))
+        ctx.surface = chat
+        ctx.who = slug(b.get("who", "")) or ctx.who
+        ctx.machine = slug(b.get("machine", "")) or "phone-or-web"
+    else:
+        relayed_by = None
+    if not (a.type and a.target and a.title):
+        die('usage: hq log <type> <area>/<project> "<title>" -m "<body>" [-n "<next>"]   (types: ' + ", ".join(TYPES) + ")")
+    a.type = a.type.lower()
+    if a.type not in TYPES:
+        hint = difflib.get_close_matches(a.type, TYPES, 1)
+        die(f"type must be one of {', '.join(TYPES)}" + (f" (did you mean {hint[0]}?)" if hint else ""))
+    if a.status and a.status not in STATUSES:
+        die(f"status must be one of {', '.join(STATUSES)}")
+    ensure_repo(ctx, write=False)
+    area, proj = resolve_target(ctx, a.target, allow_new=a.new)
+    key = f"{area}/{proj}" if proj else area
+    page = next((p for p in load_projects(ctx) if p.key == key), None) if proj else None
+    if page is not None and page.archived:
+        die(f"{key} is archived in HQ ({page.archived}). Log to another project in {area} (`hq context {area}` "
+            f"lists them), or bring it back with `hq set {key} archived=`.")
+    body = sys.stdin.read() if a.message == "-" else (a.message or "")
+    title = one_line(a.title)
+    if len(title) > 140:
+        title = trunc(title, 140)
+        warn("title shortened to 140 characters; put the detail in -m")
+    when = parse_date(a.date) if a.date else now()
+    if not when:
+        die("--date must be ISO, e.g. 2026-11-15 or 2026-11-15T14:30")
+    when = when.astimezone()
+    if a.type == "progress" and not (a.anyway or a.print or a.date or relayed_by or a.status or a.picked_up or a.unblocked):
+        recent = [u for u in load_updates(ctx) if u.target == key and u.type == "progress" and u.agent_key == ctx.agent
+                  and dt.timedelta(0) <= when - u.date < dt.timedelta(hours=PROGRESS_GAP_HOURS)]
+        if recent:
+            mins = int((when - recent[-1].date).total_seconds() // 60)
+            die(f"{ctx.agent} already logged progress on {key} {mins // 60}h{mins % 60:02d}m ago "
+                f"(\"{trunc(recent[-1].title, 70)}\"). HQ is the meta view, not a work log: fold this into your next "
+                "update that matters (done, decision, blocker, handoff), or rerun with --anyway if it really is a "
+                "separate milestone.")
+    nxt = None if a.next is None else ("" if a.next.strip().lower() in ("none", "-", "") else one_line(a.next))
+    meta = [("type", a.type), ("area", area), ("project", proj or None), ("title", title),
+            ("status", a.status or None), ("next", nxt), ("who", ctx.who), ("surface", ctx.surface or "unknown"),
+            ("machine", ctx.machine), ("date", stamp(when)), ("links", a.links or None),
+            ("tags", [t.strip() for t in (a.tags or "").split(",") if t.strip()] or None),
+            ("picked_up", True if a.picked_up else None), ("unblocked", True if a.unblocked else None),
+            ("relayed_by", relayed_by), ("seeded", day(now()) if a.date else None)]
+    text = dump_frontmatter(meta) + "\n" + (body.strip() + "\n" if body.strip() else "")
+    if a.print:
+        sys.stdout.write(text)
+        return
+    folder = ctx.root / "updates" / when.strftime("%Y") / when.strftime("%m")
+    name = f"{when:%Y-%m-%d-%H%M}-{proj or area}-{slug(title, 48) or 'update'}"
+    path = folder / f"{name}.md"
+    n = 2
+    while path.exists():
+        path, n = folder / f"{name}-{n}.md", n + 1
+
+    def mutate():
+        touched = []
+        if proj:
+            page = ctx.root / "areas" / area / f"{proj}.md"
+            if not page.exists() and not (ctx.root / "areas" / area / proj / "README.md").exists():
+                write_if_changed(page, project_page_text(proj.replace("-", " ").capitalize(), area))
+                touched.append(ctx.rel(page))
+                warn(f"created {ctx.rel(page)}; give it a title and summary with `hq set {area}/{proj} title=... summary=...`")
+        write_if_changed(path, text)
+        touched.append(ctx.rel(path))
+        touched.append(append_log(ctx, when, a.type, f"{area}/{proj}" if proj else area, title, ctx.agent
+                                  if not relayed_by else f"{ctx.agent} via {relayed_by}", ctx.rel(path)))
+        if a.type == "learning":
+            touched.append(upsert_learning(ctx, title, body, area, path, when, ctx.agent,
+                                           [t.strip() for t in (a.tags or "").split(",") if t.strip()]))
+        return touched
+
+    msg = f"hq: {a.type} {area}{'/' + proj if proj else ''}: {title} ({ctx.agent})"
+    res = transact(ctx, mutate, msg, do_snapshot=not a.no_snapshot, do_push=not a.no_push, do_commit=not a.no_commit)
+    print(f"logged {ctx.rel(path)} as {ctx.agent}{' via ' + relayed_by if relayed_by else ''}: {say_push(res)}")
+
+
+def cmd_new(ctx, a):
+    require_surface(ctx)
+    ensure_repo(ctx, write=False)
+    target = a.target.strip().strip("/")
+    area, _, proj = target.partition("/")
+    area, proj = slug(area), slug(proj)
+    if not area or (proj == "" and "/" in target):
+        die('usage: hq new <area>/<slug> "<Title>" --summary "<one line>"   or   hq new <area> "<Title>"')
+    if a.status and a.status not in STATUSES:
+        die(f"status must be one of {', '.join(STATUSES)}")
+    if not proj:
+        page = ctx.root / "areas" / area / "README.md"
+        if page.exists():
+            die(f"area {area} already exists")
+
+        def mutate():
+            write_if_changed(page, area_page_text(a.title, a.summary or "", a.order))
+            return [ctx.rel(page), append_log(ctx, now(), "new-area", area, a.title, ctx.agent, ctx.rel(page))]
+
+        res = transact(ctx, mutate, f"hq: new area {area}: {a.title} ({ctx.agent})", do_snapshot=False,
+                       do_push=not a.no_push, do_commit=not a.no_commit)
+        print(f"created areas/{area}/README.md: {say_push(res)}")
+        return
+    resolve_target(ctx, area)
+    page = ctx.root / "areas" / area / f"{proj}.md"
+    if page.exists() or (ctx.root / "areas" / area / proj / "README.md").exists():
+        die(f"{area}/{proj} already exists")
+    clash = [p.key for p in load_projects(ctx) if p.slug == proj]
+    if clash:
+        die(f"a project called '{proj}' already exists at {clash[0]}; pick a different slug")
+    when = (parse_date(a.date) or die("--date must be ISO")).astimezone() if a.date else now()
+
+    def mutate():
+        write_if_changed(page, project_page_text(a.title, area, a.summary or "", a.repo or [], a.where or [], a.link or []))
+        meta = [("type", "progress"), ("area", area), ("project", proj), ("title", f"Added to HQ: {one_line(a.title)}"),
+                ("status", a.status or "active"), ("next", one_line(a.next) if a.next else None), ("who", ctx.who),
+                ("surface", ctx.surface or "unknown"), ("machine", ctx.machine), ("date", stamp(when)),
+                ("seeded", day(now()) if a.date else None)]
+        up = ctx.root / "updates" / when.strftime("%Y") / when.strftime("%m") / f"{when:%Y-%m-%d-%H%M}-{proj}-added-to-hq.md"
+        write_if_changed(up, dump_frontmatter(meta) + "\n" + (a.message.strip() + "\n" if a.message else ""))
+        return [ctx.rel(page), ctx.rel(up), append_log(ctx, when, "progress", f"{area}/{proj}",
+                                                       f"Added to HQ: {a.title}", ctx.agent, ctx.rel(up))]
+
+    res = transact(ctx, mutate, f"hq: new project {area}/{proj}: {a.title} ({ctx.agent})", do_snapshot=False,
+                   do_push=not a.no_push, do_commit=not a.no_commit)
+    print(f"created {ctx.rel(page)}: {say_push(res)}")
+
+
+def cmd_set(ctx, a):
+    require_surface(ctx)
+    ensure_repo(ctx, write=False)
+    area, proj = resolve_target(ctx, a.target)
+    allowed = {"title", "summary", "repo", "where", "links", "order"} | ({"archived"} if proj else set())
+    changes = {}
+    for kv in a.pairs:
+        if "=" not in kv:
+            die(f"expected key=value, got '{kv}'")
+        k, v = kv.split("=", 1)
+        k = k.strip()
+        if k in ("status", "next"):
+            die(f"{k} comes from updates: hq log progress {a.target} \"...\" --{'status' if k == 'status' else 'next'} ...")
+        if k not in allowed:
+            die(f"can set: {', '.join(sorted(allowed))}")
+        vals = [x.strip() for x in v.split(",")] if k in ("repo", "where", "links") and "," in v else v.strip()
+        changes[k] = vals
+    page = (ctx.root / "areas" / area / "README.md") if not proj else next(
+        (p.path for p in load_projects(ctx) if p.key == f"{area}/{proj}"), None)
+
+    def mutate():
+        write_if_changed(page, set_frontmatter_keys(read(page), changes))
+        return [ctx.rel(page), append_log(ctx, now(), "set", f"{area}/{proj}" if proj else area,
+                                          ", ".join(f"{k}={v}" for k, v in changes.items()), ctx.agent, ctx.rel(page))]
+
+    res = transact(ctx, mutate, f"hq: set {', '.join(changes)} on {a.target} ({ctx.agent})", do_snapshot=False)
+    print(f"updated {ctx.rel(page)}: {say_push(res)}")
+
+
+def cmd_save(ctx, a):
+    require_surface(ctx)
+    ensure_repo(ctx, write=False)
+    rels = []
+    for p in a.paths:
+        full = Path(p) if os.path.isabs(p) else (Path.cwd() / p)
+        if not full.exists() and (ctx.root / p).exists():
+            full = ctx.root / p
+        r = ctx.rel(full.resolve()) if full.exists() else ctx.rel(full)
+        if r.startswith(".."):
+            die(f"{p} is outside HQ")
+        if r in GENERATED_FILES:
+            continue
+        if r.startswith("updates/") and r in git(ctx, "ls-files", "--", r).stdout.split():
+            die(f"{r} is an update; updates are never edited. Log a new one instead.")
+        rels.append(r)
+    if not rels:
+        die("name the files you changed: hq save \"<what changed>\" <path>...  (generated views are rebuilt anyway)")
+
+    def mutate():
+        return rels + [append_log(ctx, now(), "edit", ", ".join(rels)[:120], a.message, ctx.agent)]
+
+    res = transact(ctx, mutate, f"hq: {one_line(a.message)} ({ctx.agent})", do_snapshot=False)
+    print(f"saved {len(rels)} file(s): {say_push(res)}")
+
+
+def cmd_sync(ctx, a):
+    res = transact(ctx, lambda: [], f"hq: sync from {ctx.who}-{ctx.machine}", do_snapshot=not a.no_snapshot)
+    if not a.quiet or res not in ("pushed", "nothing"):
+        n = unpushed_count(ctx)
+        print(f"sync: {say_push(res) if res != 'nothing' else 'up to date'}" + (f" ({n} commit(s) still local)" if n else ""))
+
+
+def cmd_snapshot(ctx, a):
+    holder = {}
+
+    def mutate():
+        holder["path"] = snapshot(ctx, discover=a.discover)
+        return [holder["path"]] if holder["path"] else []
+
+    res = transact(ctx, mutate, f"hq: snapshot {ctx.who}-{ctx.machine}", do_snapshot=False, do_push=not a.no_push)
+    snap = ctx.root / "machines" / f"{ctx.who}-{ctx.machine}.json"
+    n = len(json.loads(read(snap)).get("repos", [])) if snap.is_file() else 0
+    print(f"snapshot {'updated' if holder.get('path') else 'unchanged'} ({n} repos; skipping {', '.join(ctx.snapshot_skip) or 'none'}): "
+          f"{say_push(res) if res != 'nothing' else 'nothing to push'}")
+
+
+def cmd_build(ctx, a):
+    if a.commit:
+        res = transact(ctx, lambda: [], f"hq: rebuild views ({ctx.agent})", do_snapshot=False)
+        print(f"build: {say_push(res) if res != 'nothing' else 'views already current'}")
+    else:
+        changed = build(ctx)
+        print("rebuilt: " + (", ".join(changed) if changed else "nothing changed"))
+
+
+def best_effort_pull(ctx):
+    try:
+        ensure_repo(ctx, write=False)
+        with Lock(ctx, wait=3):
+            ensure_repo(ctx)
+            return pull(ctx, timeout=12)
+    except (NotWritable, SystemExit):
+        return "skipped"
+
+
+def print_project(D, p, brief=False, ctx=None):
+    s = D.state[p.key]
+    ups = D.by_target.get(p.key, [])
+    last = s["last"]
+    out = [f"HQ · {p.title} ({p.key}) · {s['status']}" + (f" · updated {day(last.date)} by {last.agent}" if last else " · no updates yet")]
+    if p.archived:
+        out.append(f"ARCHIVED in HQ: {p.archived}. Not tracked here any more.")
+    if s["next"]:
+        out.append(f"Next: {one_line(s['next'])}")
+    if s["handoff"]:
+        h = s["handoff"]
+        out.append(f"OPEN HANDOFF from {h.agent} ({day(h.date)}): {h.title}  [{h.rel}]"
+                   " When you continue it, log with --picked-up.")
+    if s["blocked"]:
+        b = s["blocked"]
+        out.append(f"BLOCKED since {day(b.date)}: {b.title}  [{b.rel}]")
+    if brief:
+        recent = " · ".join(f"{day(u.date)} {u.type}: {trunc(u.title, 60)}" for u in reversed(ups[-3:]))
+        if recent:
+            out.append(f"Recent: {recent}")
+        out.append(f"More: `hq context {p.key}`. After meaningful progress: "
+                   f"`hq log <type> {p.key} \"<outcome>\" -m \"<evidence>\" -n \"<next>\"`")
+        return "\n".join(out)
+    if p.summary:
+        out.append(f"Summary: {one_line(p.summary)}")
+    meta_bits = []
+    if p.meta.get("repo"):
+        meta_bits.append("repo " + ", ".join(as_list(p.meta.get("repo"))))
+    if p.meta.get("where"):
+        meta_bits.append("local " + ", ".join(as_list(p.meta.get("where"))))
+    if meta_bits:
+        out.append(" · ".join(meta_bits))
+    out.append(f"Page: {p.rel} (About and Notes hold the durable context; read it before deep work)")
+    if ups:
+        out += ["", "Recent updates (newest first):"]
+        for u in reversed(ups[-6:]):
+            out.append(f"- {minute(u.date)} · {u.type} · {u.title} — {u.agent}  [{u.rel}]")
+        lu = ups[-1]
+        if lu.body:
+            body = lu.body.splitlines()
+            out += ["", f"Latest update in full ({lu.rel}):"] + ["  " + l for l in body[:30]]
+            if len(body) > 30:
+                out.append(f"  … ({len(body) - 30} more lines)")
+    return "\n".join(out)
+
+
+def cmd_context(ctx, a):
+    ensure_repo(ctx, write=False)
+    pulled = "skipped" if a.no_pull else best_effort_pull(ctx)
+    D = Data(ctx)
+    if a.here:
+        p = project_for_cwd(ctx, D.projects)
+        if not p:
+            if not a.brief:
+                print("hq: this folder is not mapped to an HQ project (add `repo:` or `where:` to the project page).")
+            return
+        print(print_project(D, p, brief=a.brief))
+    elif not a.target:
+        sys.stdout.write(render_now(D).replace(GENERATED + "\n", ""))
+    else:
+        area, proj = resolve_target(ctx, a.target)
+        if proj:
+            print(print_project(D, D.project(f"{area}/{proj}"), brief=a.brief))
+        else:
+            ar = next(x for x in D.areas if x.slug == area)
+            print(f"HQ · {ar.title} ({area})" + (f": {one_line(ar.summary)}" if ar.summary else ""))
+            for p in D.projects_of(area):
+                s = D.state[p.key]
+                print(f"- {p.title} ({p.key}) · {s['status']}" + (f" · next: {trunc(s['next'], 90)}" if s["next"] else "")
+                      + (f" · updated {day(s['last'].date)}" if s["last"] else ""))
+            arch = D.archived_of(area)
+            if arch:
+                print("Archived (not tracked in HQ): " + ", ".join(p.key for p in arch))
+            print(f"Page: {ar.rel}")
+    if not a.brief:
+        mine = [m for m in D.messages if m.status == "open" and m.meta.get("to") in ctx.ids()]
+        extra = []
+        if mine:
+            extra.append(f"{len(mine)} open message(s) for you: `hq inbox`")
+        n = unpushed_count(ctx)
+        if n:
+            extra.append(f"{n} local HQ commit(s) not on GitHub yet: `hq sync`")
+        if pulled == "offline":
+            extra.append("could not reach GitHub; this is the local copy")
+        if extra:
+            print("\n" + "\n".join("hq: " + e for e in extra))
+
+
+def project_for_cwd(ctx, projects):
+    projects = [p for p in projects if not p.archived]
+    cwd = Path.cwd().resolve()
+    remote = run(["git", "config", "--get", "remote.origin.url"], cwd=str(cwd)).stdout.strip()
+    rn = norm_remote(remote)
+    if rn:
+        for p in projects:
+            if any(norm_remote(r) == rn for r in as_list(p.meta.get("repo"))):
+                return p
+    for p in projects:
+        for w in as_list(p.meta.get("where")):
+            m, _, path = w.partition(":")
+            if m == ctx.machine and path:
+                wp = Path(os.path.expanduser(path)).resolve()
+                if cwd == wp or wp in cwd.parents:
+                    return p
+    return None
+
+
+def cmd_msg(ctx, a):
+    require_surface(ctx)
+    ensure_repo(ctx, write=False)
+    to = a.to.strip().lower()
+    if not re.match(r"^[a-z0-9][a-z0-9-]*(@[a-z0-9-]+)?$", to):
+        die("send to an agent id (alex-hermes@laptop), a person-tool (alex-hermes), a person (alex) or all")
+    when = now()
+    body = sys.stdin.read() if a.message == "-" else (a.message or "")
+    path = ctx.root / "mailbox" / to / f"{when:%Y-%m-%d-%H%M}-from-{slug(ctx.agent.replace('@', '-at-'), 40)}-{slug(a.subject, 40) or 'message'}.md"
+    meta = [("from", ctx.agent), ("to", to), ("subject", one_line(a.subject)), ("date", stamp(when)),
+            ("status", "open"), ("reply_to", a.reply_to or None)]
+
+    def mutate():
+        write_if_changed(path, dump_frontmatter(meta) + "\n" + body.strip() + "\n")
+        return [ctx.rel(path), append_log(ctx, when, "msg", to, a.subject, ctx.agent, ctx.rel(path))]
+
+    res = transact(ctx, mutate, f"hq: message to {to}: {one_line(a.subject)} ({ctx.agent})", do_snapshot=False)
+    print(f"sent {ctx.rel(path)}: {say_push(res)}")
+
+
+def cmd_inbox(ctx, a):
+    ensure_repo(ctx, write=False)
+    if not a.no_pull:
+        best_effort_pull(ctx)
+    msgs = [m for m in load_messages(ctx) if m.status == "open" and (a.all or m.meta.get("to") in ctx.ids())]
+    if not msgs:
+        print("inbox: nothing open" + ("" if a.all else f" for {', '.join(sorted(ctx.ids()))}"))
+        return
+    for m in msgs:
+        first = "\n".join("  " + l for l in m.body.strip().splitlines()[:4])
+        print(f"- {m.rel}\n  from {m.meta.get('from')} to {m.meta.get('to')} · {day(m.date)} · {m.meta.get('subject')}\n{first}")
+    print("\nClose one with: hq ack <path> [-m \"<reply>\"]")
+
+
+def cmd_ack(ctx, a):
+    require_surface(ctx)
+    ensure_repo(ctx, write=False)
+    src = Path(a.path) if os.path.isabs(a.path) else (ctx.root / a.path if (ctx.root / a.path).exists() else Path.cwd() / a.path)
+    if not src.exists():
+        die(f"no message at {a.path}")
+    msg = Page(ctx, src)
+    when = now()
+    dest = src.parent / "done" / src.name
+
+    def mutate():
+        text = set_frontmatter_keys(read(src), {"status": "done", "done_by": ctx.agent, "done_at": stamp(when)})
+        write_if_changed(dest, text)
+        src.unlink()
+        touched = [ctx.rel(src), ctx.rel(dest)]
+        if a.message:
+            sender = (msg.meta.get("from") or "all").lower()
+            rp = ctx.root / "mailbox" / sender / f"{when:%Y-%m-%d-%H%M}-from-{slug(ctx.agent.replace('@', '-at-'), 40)}-re-{slug(msg.meta.get('subject', ''), 36) or 'reply'}.md"
+            meta = [("from", ctx.agent), ("to", sender), ("subject", "Re: " + one_line(msg.meta.get("subject", ""))),
+                    ("date", stamp(when)), ("status", "open"), ("reply_to", ctx.rel(dest))]
+            write_if_changed(rp, dump_frontmatter(meta) + "\n" + a.message.strip() + "\n")
+            touched.append(ctx.rel(rp))
+        touched.append(append_log(ctx, when, "ack", msg.meta.get("to", ""), msg.meta.get("subject", ""), ctx.agent, ctx.rel(dest)))
+        return touched
+
+    res = transact(ctx, mutate, f"hq: done with message {src.name} ({ctx.agent})", do_snapshot=False)
+    print(f"closed {ctx.rel(dest)}" + (" and replied" if a.message else "") + f": {say_push(res)}")
+
+
+def compiled_set(ctx):
+    f = ctx.root / ".hq" / "compiled"
+    return {l.strip() for l in read(f).splitlines() if l.strip() and not l.startswith("#")} if f.exists() else set()
+
+
+def cmd_pending(ctx, a):
+    ensure_repo(ctx, write=False)
+    done = compiled_set(ctx)
+    ups = [u for u in load_updates(ctx) if u.path.name not in done]
+    if not ups:
+        print("pending: every update has been compiled")
+        return
+    print(f"{len(ups)} update(s) not yet folded into the pages (oldest first). Procedure: system/compile.md")
+    for u in ups:
+        print(f"- {u.rel} · {u.type} · {u.target} · {u.title}")
+
+
+def cmd_compiled(ctx, a):
+    require_surface(ctx)
+    ensure_repo(ctx, write=False)
+    names = [Path(p).name for p in a.paths]
+    f = ctx.root / ".hq" / "compiled"
+
+    def mutate():
+        f.parent.mkdir(exist_ok=True)
+        have = compiled_set(ctx)
+        new = [n for n in names if n not in have]
+        if new:
+            if not f.exists():
+                f.write_text("# Updates already folded into the pages by a compile pass (system/compile.md).\n", encoding="utf-8")
+            with open(f, "a", encoding="utf-8") as fh:
+                fh.write("".join(n + "\n" for n in new))
+        return [ctx.rel(f), append_log(ctx, now(), "compile", "-", f"folded {len(new)} update(s) into the pages", ctx.agent)]
+
+    res = transact(ctx, mutate, f"hq: compiled {len(names)} update(s) ({ctx.agent})", do_snapshot=False)
+    print(f"marked {len(names)} update(s) compiled: {say_push(res)}")
+
+
+def cmd_find(ctx, a):
+    q = a.query.lower()
+    hits = []
+    for folder in ("areas", "learnings", "system", "sources", "updates", "mailbox"):
+        base = ctx.root / folder
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*"), reverse=(folder == "updates")):
+            if not p.is_file() or p.suffix not in (".md", ".txt"):
+                continue
+            for i, line in enumerate(read(p).splitlines(), 1):
+                if q in line.lower():
+                    hits.append(f"{ctx.rel(p)}:{i}: {trunc(line, 140)}")
+                    if len(hits) >= a.limit:
+                        break
+            if len(hits) >= a.limit:
+                break
+        if len(hits) >= a.limit:
+            break
+    print("\n".join(hits) if hits else f"nothing matches '{a.query}'")
+
+
+def cmd_lint(ctx, a):
+    D = Data(ctx)
+    issues = []
+    for p in D.live:
+        s = D.state[p.key]
+        if not p.summary:
+            issues.append(f"{p.rel}: no summary (hq set {p.key} summary=\"...\")")
+        if not s["last"]:
+            issues.append(f"{p.rel}: no updates yet")
+        if D.ref and s["status"] == "active" and s["last"] and (D.ref - s["last"].date).days >= STALE_DAYS:
+            issues.append(f"{p.rel}: active but quiet since {day(s['last'].date)}: still active, or paused?")
+        if D.ref and s["handoff"] and (D.ref - s["handoff"].date).days >= HANDOFF_OLD_DAYS:
+            issues.append(f"{p.rel}: handoff open since {day(s['handoff'].date)}: picked up?")
+        if D.ref and s["blocked"] and (D.ref - s["blocked"].date).days >= BLOCKER_OLD_DAYS:
+            issues.append(f"{p.rel}: blocked since {day(s['blocked'].date)}: still blocked?")
+    keys = {p.key for p in D.projects} | {ar.slug for ar in D.areas} | {"-"}
+    for u in D.updates:
+        if u.target not in keys:
+            issues.append(f"{u.rel}: points at {u.target}, which has no page")
+    linked = set()
+    pages = [p.path for p in D.projects] + [ar.path for ar in D.areas] + [p.path for p in D.learnings] + \
+        [p.path for p in D.system] + [ctx.root / n for n in ("README.md", "AGENTS.md") if (ctx.root / n).exists()]
+    for path in pages:
+        for target in re.findall(r"\]\(([^)\s]+)\)", read(path)):
+            if re.match(r"^[a-z]+:", target) or target.startswith("#"):
+                continue
+            t = (path.parent / target.split("#")[0]).resolve()
+            linked.add(t)
+            if not t.exists():
+                issues.append(f"{ctx.rel(path)}: broken link {target}")
+    for p in D.learnings:
+        if p.path.resolve() not in linked:
+            issues.append(f"{p.rel}: no page links here (link it from the project or area it came from)")
+    if D.ref:
+        for m in D.messages:
+            if m.status == "open" and m.date and (D.ref - m.date).days >= 7:
+                issues.append(f"{m.rel}: open for a week")
+    print("\n".join(issues) if issues else "lint: clean")
+
+
+def cmd_whoami(ctx, a):
+    print(f"agent    {ctx.agent}" + ("  (tool guessed from the environment)" if ctx.surface and ctx.surface_guessed else ""))
+    tool = ctx.surface_error or (surface_label(ctx.surface) if ctx.surface else "unknown: pass -s <tool>")
+    print(f"who      {ctx.who}\nmachine  {ctx.machine}\nsurface  {ctx.surface or '-'} ({tool})")
+    if ctx.claude_accounts:
+        print("claude   " + ", ".join(f"{tilde(d)} = {s}" for d, s in sorted(ctx.claude_accounts.items())))
+    print(f"hq dir   {ctx.root}\nconfig   {ctx.config_file}{'' if ctx.config_file.exists() else ' (missing: run install.sh)'}")
+    print(f"repos    {ctx.repos_file}")
+    print(f"inbox    {', '.join(sorted(ctx.ids()))}")
+
+
+def public_remote(remote):
+    """PUBLIC, PRIVATE or INTERNAL for a GitHub remote, "" when gh cannot tell."""
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", remote)
+    if not m or not shutil.which("gh"):
+        return ""
+    r = run(["gh", "repo", "view", m.group(1), "--json", "visibility", "-q", ".visibility"], timeout=15)
+    return r.stdout.strip().upper() if r.returncode == 0 else ""
+
+
+def cmd_doctor(ctx, a):
+    ok = True
+
+    def line(good, text, fix=""):
+        nonlocal ok
+        ok = ok and good
+        print(f"{'ok ' if good else 'FIX'}  {text}" + (f"\n     -> {fix}" if fix and not good else ""))
+
+    line(sys.version_info >= (3, 9), f"python {sys.version.split()[0]}", "install Python 3.9+")
+    line(shutil.which("git") is not None, "git on PATH", "install git (xcode-select --install)")
+    line((ctx.root / ".git").exists(), f"HQ clone at {ctx.root}", "clone your HQ repo to ~/hq (README.md)")
+    if not (ctx.root / ".git").exists():
+        sys.exit(1)
+    remote = git(ctx, "remote", "get-url", "origin").stdout.strip()
+    line(bool(remote), f"remote {remote or 'missing'}", f"git -C {ctx.root} remote add origin <your private HQ repo URL>")
+    vis = public_remote(remote) if remote else ""
+    line(vis != "PUBLIC", "HQ repo is private" if vis else "HQ repo visibility (not checked: needs gh)",
+         "make it private (gh repo edit --visibility private): snapshots list your local repos and their state")
+    line(ctx.configured, f"identity {ctx.agent} from {ctx.config_file}", "run ~/hq/install.sh")
+    email = git(ctx, "config", "user.email").stdout.strip()
+    line(bool(email), f"commit identity {email or 'missing'}", "run ~/hq/install.sh (it sets the repo's git identity)")
+    drv = git(ctx, "config", "--get", "merge.hq.driver").stdout.strip()
+    line(bool(drv), "merge driver for generated blocks", "run any hq write command once, or install.sh")
+    found = shutil.which("hq")
+    line(bool(found) and os.path.realpath(found) == os.path.realpath(__file__), f"`hq` on PATH ({found or 'not found'})",
+         "ln -sf ~/hq/bin/hq ~/.local/bin/hq and make sure ~/.local/bin is on PATH")
+    if remote:
+        r = git(ctx, "ls-remote", "--heads", "origin", "main", timeout=15)
+        line(r.returncode == 0, "GitHub reachable with these credentials", (r.stderr or "").strip()[:200] or "check gh auth status")
+    n = unpushed_count(ctx)
+    line(n == 0, f"{n} local commit(s) not pushed", "hq sync")
+    line(not in_rebase(ctx), "no rebase in progress", f"cd {ctx.root} && git status")
+    line(ctx.repos_file.exists(), f"repo list for snapshots ({ctx.repos_file})", "hq snapshot --discover")
+
+    def knows(f):
+        return f.exists() and "hq:begin" in read(f)
+
+    def has_skill(*bases):
+        """The hq skill (skills/hq in this repo): linked into a skills folder, or inside an installed plugin."""
+        for b in bases:
+            if (b / "hq" / "SKILL.md").exists() or (b.name == "cache" and b.is_dir() and next(b.rglob("skills/hq/SKILL.md"), None)):
+                return True
+        return False
+
+    home = Path.home()
+    skills = []  # (installed, label): informational, never fails the doctor
+    claude_dirs = [d for d in [home / ".claude", *sorted(home.glob(".claude-*"))]
+                   if d.is_dir() and not d.name.endswith((".hq-backup", ".json", ".lock"))
+                   and ((d / "settings.json").exists() or (d / "projects").is_dir() or (d / ".claude.json").exists())]
+    for d in claude_dirs:
+        s = claude_surface(d, ctx.claude_accounts)
+        line(knows(d / "CLAUDE.md"), f"Claude Code ({tilde(d)}) knows about HQ ({tilde(d / 'CLAUDE.md')})", "rerun ~/hq/install.sh")
+        line(s != "claude-code", f"Claude Code ({tilde(d)}) writes as {s}",
+             f"tell HQ which account {tilde(d)} is: ~/hq/install.sh --claude-account {tilde(d)}=<name>")
+        skills.append((has_skill(d / "skills", d / "plugins" / "cache"), f"Claude Code ({tilde(d)})"))
+    for folder, f, label in ((".codex", "AGENTS.md", "Codex"), (".gemini", "GEMINI.md", "Antigravity / Gemini CLI"),
+                             (".hermes", "SOUL.md", "Hermes"), (".openclaw/workspace", "AGENTS.md", "OpenClaw")):
+        if (home / folder).is_dir() and (label != "Hermes" or (home / folder / f).exists()):
+            line(knows(home / folder / f), f"{label} knows about HQ ({tilde(home / folder / f)})", "rerun ~/hq/install.sh")
+    if (home / ".codex").is_dir():
+        skills.append((has_skill(home / ".codex" / "skills", home / ".agents" / "skills", home / ".codex" / "plugins" / "cache"), "Codex"))
+    for folder, label in ((".hermes", "Hermes"), (".openclaw", "OpenClaw"), (".cursor", "Cursor")):
+        if (home / folder).is_dir():
+            skills.append((has_skill(home / folder / "skills", home / ".agents" / "skills"), label))
+    for good, label in skills:
+        print(f"{'ok ' if good else '-- '}  hq skill for {label}" + ("" if good else ": not installed (system/connect.md)"))
+    print("doctor: all good" if ok else "doctor: fix the lines marked FIX")
+    sys.exit(0 if ok else 1)
+
+
+def cmd_merge_driver(ctx, a):
+    """git merge driver: 3-way merge the hand-written text, empty the hq blocks (the next build refills them)."""
+    cur, base, other = read(a.current), read(a.base) if os.path.exists(a.base) else "", read(a.other)
+    if cur.startswith(GENERATED) or other.startswith(GENERATED):
+        return 0
+
+    def strip(t):
+        return BLOCK_RE.sub(lambda m: m.group(1) + "\n" + m.group(4), t)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        files = []
+        for name, t in (("current", cur), ("base", base), ("other", other)):
+            fp = os.path.join(tmp, name)
+            Path(fp).write_text(strip(t), encoding="utf-8")
+            files.append(fp)
+        r = run(["git", "merge-file", "-p", "-L", "mine", "-L", "base", "-L", "theirs", *files])
+    Path(a.current).write_text(r.stdout, encoding="utf-8")
+    sys.exit(0 if r.returncode == 0 else 1)
+
+
+HELP = f"""hq {VERSION}: the door into HQ (shared progress and knowledge across machines, tools and agents)
+
+Read (on need: when asked where something stands or what another agent did, or to continue handed-over work)
+  hq context                          the meta view: every area and project, what needs attention
+  hq context <area>[/<project>]       one area or project: status, next, handoffs, recent updates
+  hq context --here                   the project for the repo you are standing in
+  hq inbox                            open messages for you          hq find <words>   search pages and updates
+Write (only what matters beyond today: finished, decided, blocked, handed off, learned)
+  hq log <type> <area>/<project> "<title>" -m "<body>" [-n "<next>"] [--status <s>] [-l <url>] [-s <tool>]
+        types: {', '.join(TYPES)}
+        status: {', '.join(STATUSES)}   (--picked-up closes a handoff, --unblocked clears a blocker)
+        One agent's progress on one project at most every {PROGRESS_GAP_HOURS}h (--anyway for a real milestone).
+  hq new <area>/<slug> "<Title>" --summary "<one line>" [--repo owner/name] [--where machine:path]
+  hq set <area>/<project> summary="..." [title=... repo=... where=... archived="<why it leaves HQ>"]
+  hq save "<what changed>" <path>...  commit pages you edited by hand
+  hq msg <to> "<subject>" -m "<body>" message another agent;  hq ack <path> [-m "<reply>"] close one
+Keep it healthy
+  hq sync            pull, snapshot this machine's repos, rebuild views, push
+  hq snapshot        refresh this machine's repo state (--discover to rescan)
+  hq pending         updates not yet folded into the pages;  hq compiled <path>... marks them
+  hq lint            stale, broken or orphaned things      hq build [--commit]  regenerate the views
+  hq whoami | hq doctor | hq path | hq version
+Who wrote what: every write records person-tool@machine. Tools (-s): {surface_choices()}
+Without a shell, end your reply with an `hq` block (see AGENTS.md) and someone relays it: hq log --from-block
+"""
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) >= 3 and argv[0] in ("-s", "--surface"):
+        argv = argv[2:3] + argv[0:2] + argv[3:]
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        print(HELP)
+        return
+    if argv[0] in ("version", "--version"):
+        print(f"hq {VERSION}")
+        return
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-s", "--surface", help="which tool is writing: " + ", ".join(SURFACES))
+    ap = argparse.ArgumentParser(prog="hq", add_help=False)
+    sub = ap.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("log", parents=[common])
+    p.add_argument("type", nargs="?")
+    p.add_argument("target", nargs="?")
+    p.add_argument("title", nargs="?")
+    p.add_argument("-m", "--message", help="body; '-' reads stdin")
+    p.add_argument("-n", "--next", help="the next step ('none' clears it)")
+    p.add_argument("--status", choices=STATUSES)
+    p.add_argument("-l", "--link", dest="links", action="append")
+    p.add_argument("--tags", help="comma-separated, for learnings")
+    p.add_argument("--picked-up", action="store_true", help="this continues the open handoff")
+    p.add_argument("--unblocked", action="store_true", help="the blocker is gone")
+    p.add_argument("--new", action="store_true", help="create the project page if it does not exist")
+    p.add_argument("--anyway", action="store_true", help="log progress even though this agent logged some recently")
+    p.add_argument("--from-block", nargs="?", const="-", help="read an hq block (file or stdin)")
+    p.add_argument("--print", action="store_true", help="print the update instead of writing it")
+    p.add_argument("--date", help=argparse.SUPPRESS)
+    p.add_argument("--no-push", action="store_true")
+    p.add_argument("--no-commit", action="store_true")
+    p.add_argument("--no-snapshot", action="store_true")
+
+    p = sub.add_parser("new", parents=[common])
+    p.add_argument("target")
+    p.add_argument("title")
+    p.add_argument("--summary")
+    p.add_argument("--repo", action="append")
+    p.add_argument("--where", action="append")
+    p.add_argument("--link", action="append")
+    p.add_argument("--status", choices=STATUSES)
+    p.add_argument("-n", "--next")
+    p.add_argument("-m", "--message")
+    p.add_argument("--order", type=int, default=50)
+    p.add_argument("--date", help=argparse.SUPPRESS)
+    p.add_argument("--no-push", action="store_true")
+    p.add_argument("--no-commit", action="store_true")
+
+    p = sub.add_parser("set", parents=[common])
+    p.add_argument("target")
+    p.add_argument("pairs", nargs="+")
+
+    p = sub.add_parser("save", parents=[common])
+    p.add_argument("message")
+    p.add_argument("paths", nargs="*")
+
+    p = sub.add_parser("context", parents=[common])
+    p.add_argument("target", nargs="?")
+    p.add_argument("--here", action="store_true")
+    p.add_argument("--brief", action="store_true")
+    p.add_argument("--no-pull", action="store_true")
+
+    p = sub.add_parser("msg", parents=[common])
+    p.add_argument("to")
+    p.add_argument("subject")
+    p.add_argument("-m", "--message")
+    p.add_argument("--reply-to")
+
+    p = sub.add_parser("inbox", parents=[common])
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--no-pull", action="store_true")
+
+    p = sub.add_parser("ack", parents=[common])
+    p.add_argument("path")
+    p.add_argument("-m", "--message")
+
+    p = sub.add_parser("sync", parents=[common])
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--no-snapshot", action="store_true")
+
+    p = sub.add_parser("snapshot", parents=[common])
+    p.add_argument("--discover", action="store_true")
+    p.add_argument("--no-push", action="store_true")
+
+    p = sub.add_parser("build", parents=[common])
+    p.add_argument("--commit", action="store_true")
+
+    sub.add_parser("pending", parents=[common])
+    p = sub.add_parser("compiled", parents=[common])
+    p.add_argument("paths", nargs="+")
+    p = sub.add_parser("find", parents=[common])
+    p.add_argument("query")
+    p.add_argument("--limit", type=int, default=40)
+    sub.add_parser("lint", parents=[common])
+    sub.add_parser("whoami", parents=[common])
+    sub.add_parser("doctor", parents=[common])
+    sub.add_parser("path", parents=[common])
+    p = sub.add_parser("merge-driver")
+    p.add_argument("base")
+    p.add_argument("current")
+    p.add_argument("other")
+    p.add_argument("pathname", nargs="?")
+
+    if argv[0] not in sub.choices:
+        hint = difflib.get_close_matches(argv[0], list(sub.choices), 1)
+        die(f"unknown command '{argv[0]}'" + (f"; did you mean `hq {hint[0]}`?" if hint else "; see `hq help`"))
+    a = ap.parse_args(argv)
+    ctx = Ctx(surface=getattr(a, "surface", None))
+    if a.cmd == "path":
+        print(ctx.root)
+        return
+    handlers = {"log": cmd_log, "new": cmd_new, "set": cmd_set, "save": cmd_save, "context": cmd_context,
+                "msg": cmd_msg, "inbox": cmd_inbox, "ack": cmd_ack, "sync": cmd_sync, "snapshot": cmd_snapshot,
+                "build": cmd_build, "pending": cmd_pending, "compiled": cmd_compiled, "find": cmd_find,
+                "lint": cmd_lint, "whoami": cmd_whoami, "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
+    handlers[a.cmd](ctx, a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

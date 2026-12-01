@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "hq-for-agents",
+  "description": "HQ for Agents: a git-backed progress board shared by all your coding agents and machines.",
+  "owner": { "name": "Walliiee" },
+  "plugins": [
+    {
+      "name": "hq",
+      "source": "./",
+      "description": "The hq skill: when an agent should log progress to HQ, when to read it, and how to message other agents.",
+      "version": "2.0.0",
+      "category": "productivity"
+    }
+  ]
+}

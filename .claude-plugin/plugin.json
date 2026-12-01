@@ -1,0 +1,8 @@
+{
+  "name": "hq",
+  "version": "2.0.0",
+  "description": "HQ for Agents: one private git repo where all your coding agents, on all your machines, log what they finished, decided, handed over or got stuck on. The hq skill tells an agent when to write, when to read and how.",
+  "author": { "name": "Walliiee" },
+  "license": "MIT",
+  "keywords": ["agents", "progress", "handoff", "multi-agent", "git", "llm-wiki"]
+}

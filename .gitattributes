@@ -1,0 +1,12 @@
+# How git merges HQ when two machines write at once (details: system/how-hq-works.md).
+# The log is append-only: keep both sides' lines.
+log.md merge=union
+.hq/compiled merge=union
+# Generated views and pages with generated blocks: merge the hand-written text,
+# then `hq` rebuilds the blocks. The driver is configured by `hq` itself.
+now.md merge=hq
+index.md merge=hq
+machines/README.md merge=hq
+areas/**/*.md merge=hq
+learnings/*.md merge=hq
+*.md text eol=lf

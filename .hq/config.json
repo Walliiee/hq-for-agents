@@ -1,0 +1,6 @@
+{
+  "surfaces": {},
+  "snapshot_skip": "*brain*,*private*",
+  "claude_accounts": {},
+  "claude_login_rules": []
+}
