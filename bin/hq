@@ -2089,6 +2089,86 @@ def cmd_merge_driver(ctx, a):
     sys.exit(0 if r.returncode == 0 else 1)
 
 
+# ---------------------------------------------------------------- init
+
+AGENTS_TITLE = "# HQ: protocol for agents"
+# The owner's own sections of a new AGENTS.md, exactly as the template has them (a test keeps the two equal).
+DEFAULT_AGENTS_OWNER = (
+    "## Areas\n\n"
+    "<!-- Make it yours: one row per area. Each area is a folder under areas/ with a README.md. -->\n\n"
+    "| Slug | Area |\n|---|---|\n"
+    "| `work` | Paid work and side projects |\n"
+    "| `personal` | Your own AI setup, tools and learning |\n\n"
+    "`hq context` lists the projects in each. Add an area by creating `areas/<slug>/README.md` (copy an existing one) "
+    "and a row here.\n\n"
+    "## What does not go here\n\n"
+    "<!-- Make it yours: name the systems that hold what HQ should only link to. -->\n\n"
+    "- Code (it lives in project repos), task lists (they live in your task tracker), meeting notes, anything restricted, "
+    "secrets, and personal data such as contact details, client names or children's details.\n"
+    "- Everyone with access to this repo can read all of it. Link to where things live instead.\n"
+)
+
+
+def cmd_init(ctx, a):
+    """Prepare a fresh copy of the template: engine source, AGENTS.md with its protocol block, one area, first views."""
+    require_surface(ctx)
+    ensure_repo(ctx, write=False)
+    if load_updates(ctx):
+        die("this HQ already has updates, so it is set up; hq init only prepares a fresh copy of the template. "
+            f"To connect another machine, run {ctx.root}/install.sh there.")
+    cfg_path = ctx.root / ".hq" / "config.json"
+    cfg = {}
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(read(cfg_path))
+        except ValueError as e:
+            die(f"{cfg_path} is not valid JSON ({e}); fix it, then run hq init again")
+        if not isinstance(cfg, dict):
+            die(f"{cfg_path} must hold a JSON object; fix it, then run hq init again")
+    if "engine" in cfg and not isinstance(cfg["engine"], dict):
+        die(f'"engine" in {cfg_path} must be an object, for example {{"source": "{DEFAULT_ENGINE_SOURCE}"}}')
+    done = []
+
+    def mutate():
+        paths = []
+        engine = dict(cfg.get("engine") or {})
+        if not engine.get("source"):
+            engine["source"] = DEFAULT_ENGINE_SOURCE
+            cfg["engine"] = engine
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            paths.append(ctx.rel(cfg_path))
+            done.append(f"hq upgrade takes new releases from {DEFAULT_ENGINE_SOURCE} (engine.source in .hq/config.json)")
+        agents = ctx.root / "AGENTS.md"
+        if not agents.is_file():
+            agents.write_text(f"{AGENTS_TITLE}\n\n<!-- hq:protocol -->\n<!-- /hq:protocol -->\n\n{DEFAULT_AGENTS_OWNER}",
+                              encoding="utf-8")
+            paths.append("AGENTS.md")
+            done.append("wrote AGENTS.md: the shared protocol, then your Areas and What does not go here")
+        elif replace_block(read(agents), "protocol", "") is None:
+            agents.write_text(insert_block_after_h1(read(agents), "protocol", ""), encoding="utf-8")
+            paths.append("AGENTS.md")
+            done.append("added the shared protocol block to AGENTS.md, after its title; the rest is untouched")
+        if not (ctx.root / PROTOCOL_SOURCE).is_file():
+            warn(f"no {PROTOCOL_SOURCE} here, so the protocol block in AGENTS.md stays empty until hq upgrade brings it")
+        if not any((ctx.root / "areas").glob("*/README.md")):
+            page = ctx.root / "areas" / "personal" / "README.md"
+            page.parent.mkdir(parents=True, exist_ok=True)
+            page.write_text(area_page_text("Personal", "Your own AI setup, tools and learning.", 1), encoding="utf-8")
+            paths.append(ctx.rel(page))
+            done.append("added the area personal (areas/personal/README.md)")
+        paths.append(append_log(ctx, now(), "init", "-", "HQ set up from the template", ctx.agent))
+        return paths
+
+    # no machine snapshot: install.sh takes the first one, once it knows the repo is private
+    res = transact(ctx, mutate, f"hq: init ({ctx.agent})", do_snapshot=False)
+    for line in done or ["engine source, AGENTS.md and areas were already in place"]:
+        print(f"init: {line}")
+    print(f"init: first views built; {say_push(res) if res != 'nothing' else 'nothing new to push'}")
+    print(f"next: {ctx.root}/install.sh --machine <short name> on each machine, then make it yours: the Areas table "
+          "in AGENTS.md (one areas/<slug>/README.md per area) and .hq/config.json")
+
+
 # ---------------------------------------------------------------- upgrade
 
 def version_key(v):
@@ -2294,6 +2374,7 @@ Keep it healthy
   hq snapshot        refresh this machine's repo state (--discover to rescan)
   hq pending         updates not yet folded into the pages;  hq compiled <path>... marks them
   hq lint            stale, broken or orphaned things      hq build [--commit]  regenerate the views
+  hq init            set up a fresh copy of the template (once, before install.sh)
   hq upgrade [--ref <tag>] [--dry-run]   take a newer engine release: only the files in .hq/engine-files change
   hq whoami | hq doctor | hq path | hq version
 Who wrote what: every write records person-tool@machine. Tools (-s): {surface_choices()}
@@ -2398,6 +2479,7 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=40)
     sub.add_parser("lint", parents=[common])
     sub.add_parser("whoami", parents=[common])
+    sub.add_parser("init", parents=[common])
     p = sub.add_parser("upgrade", parents=[common])
     p.add_argument("--ref", help="a tag or branch at the engine source (default: its newest vX.Y.Z tag)")
     p.add_argument("--source", help="the engine repo (default: engine.source in .hq/config.json, else the public one)")
@@ -2421,7 +2503,7 @@ def main(argv=None):
     handlers = {"log": cmd_log, "new": cmd_new, "set": cmd_set, "save": cmd_save, "context": cmd_context,
                 "msg": cmd_msg, "inbox": cmd_inbox, "ack": cmd_ack, "sync": cmd_sync, "snapshot": cmd_snapshot,
                 "build": cmd_build, "pending": cmd_pending, "compiled": cmd_compiled, "find": cmd_find,
-                "lint": cmd_lint, "whoami": cmd_whoami, "upgrade": cmd_upgrade, "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
+                "lint": cmd_lint, "whoami": cmd_whoami, "upgrade": cmd_upgrade, "init": cmd_init, "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
     handlers[a.cmd](ctx, a)
 
 
