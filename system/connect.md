@@ -26,7 +26,7 @@ gh repo clone <you>/<your-hq> ~/hq && ~/hq/install.sh --machine laptop
 `install.sh` is safe to rerun, and rerunning it is how a changed [snippet.md](snippet.md) reaches every tool. It:
 
 - links `hq` into `~/.local/bin`;
-- writes `~/.config/hq/env`: who, which machine, the git identity for HQ commits (from the logged-in `gh` account), and which Claude account each Claude Code folder is. Lines you add yourself (`HQ_SNAPSHOT_SKIP`, `HQ_REPOS_FILE`) survive a rerun;
+- writes `~/.config/hq/env` through `hq config set`: who, which machine, the git identity for HQ commits (from the logged-in `gh` account), and which Claude account each Claude Code folder is. Only those lines change; lines you add yourself (`HQ_SNAPSHOT_SKIP`, `HQ_REPOS_FILE`, comments) survive a rerun. `hq config` shows every setting and where it came from;
 - finds the git repos for machine snapshots (`~/.config/hq/repos`, editable). Repos matching `snapshot_skip` in `.hq/config.json` never show in snapshots;
 - adds the HQ section from [snippet.md](snippet.md) to every always-loaded instruction file it finds (the table above), backing each file up the first time;
 - runs `hq doctor`, then the first `hq sync`, but only once the repo is known to be private: snapshots list your local repos and their state. `gh` checks GitHub; without it, `install.sh` asks, and when it cannot ask it skips the sync. A public repo is never synced.

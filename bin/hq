@@ -411,14 +411,24 @@ def detect_surface(claude_accounts=None):
 class Ctx:
     def __init__(self, surface=None):
         self.config_file, self.env = load_env_file()
+        self.settings = {}  # KEY -> (value, where it came from), for `hq config`
 
-        def g(k, d=""):
-            return os.environ.get(k) or self.env.get(k) or d
+        def g(k, d="", repo="", default_from="default"):
+            """One setting: the environment, then the machine file, then the repo config, then the default."""
+            for value, source in ((os.environ.get(k), "environment"), (self.env.get(k), "machine file"),
+                                  (repo, "repo config"), (d, default_from)):
+                if callable(value):
+                    value = value()  # a default that costs something is only worked out when needed
+                if value:
+                    self.settings[k] = (value, source)
+                    return value
+            self.settings[k] = ("", "unset")
+            return ""
 
         here = Path(os.path.realpath(__file__)).parent.parent
-        self.root = Path(os.path.expanduser(g("HQ_DIR", str(here)))).resolve()
-        self.who = slug(g("HQ_WHO") or os.environ.get("USER", "someone")) or "someone"
-        self.machine = slug(g("HQ_MACHINE") or default_machine()) or "machine"
+        self.root = Path(os.path.expanduser(g("HQ_DIR", str(here), default_from="default: this clone"))).resolve()
+        self.who = slug(g("HQ_WHO", os.environ.get("USER", "someone"), default_from="default: your login")) or "someone"
+        self.machine = slug(g("HQ_MACHINE", default_machine, default_from="default: this computer's name")) or "machine"
         self.repos_file = Path(os.path.expanduser(g("HQ_REPOS_FILE", "~/.config/hq/repos")))
         self.scan_roots = [Path(os.path.expanduser(p)) for p in g("HQ_SCAN_ROOTS", "~").split(":") if p]
         self.git_name = g("HQ_GIT_NAME")
@@ -430,13 +440,19 @@ class Ctx:
                 SURFACES[slug(k)] = str(v)
         repo_accounts = self.repo_config.get("claude_accounts") or {}
         repo_accounts = " ".join(f"{d}={n}" for d, n in repo_accounts.items()) if isinstance(repo_accounts, dict) else ""
-        self.claude_accounts = parse_claude_accounts(g("HQ_CLAUDE_ACCOUNTS") or repo_accounts)
-        skip = g("HQ_SNAPSHOT_SKIP") or str(self.repo_config.get("snapshot_skip") or DEFAULT_SNAPSHOT_SKIP)
+        self.claude_accounts = parse_claude_accounts(g("HQ_CLAUDE_ACCOUNTS", repo=repo_accounts))
+        skip = g("HQ_SNAPSHOT_SKIP", DEFAULT_SNAPSHOT_SKIP, repo=str(self.repo_config.get("snapshot_skip") or ""))
         self.snapshot_skip = [p.strip().lower() for p in skip.split(",")
                               if p.strip() and p.strip().lower() != "none"]
-        raw = surface or g("HQ_SURFACE") or detect_surface(self.claude_accounts)
+        env_surface = g("HQ_SURFACE")
+        detected = "" if surface or env_surface else detect_surface(self.claude_accounts)
+        raw = surface or env_surface or detected
+        if surface:
+            self.settings["HQ_SURFACE"] = (surface, "-s on the command line")
+        elif detected:
+            self.settings["HQ_SURFACE"] = (detected, "detected from the environment")
         self.surface = slug(raw) if raw else ""
-        self.surface_guessed = not (surface or g("HQ_SURFACE"))
+        self.surface_guessed = not (surface or env_surface)
         self.surface_error = "" if not self.surface or known_surface(self.surface) else unknown_surface_msg(self.surface)
 
     @property
@@ -1979,6 +1995,84 @@ def cmd_lint(ctx, a):
     print("\n".join(issues) if issues else "lint: clean")
 
 
+CONFIG_KEYS = ("HQ_WHO", "HQ_MACHINE", "HQ_DIR", "HQ_CLAUDE_ACCOUNTS", "HQ_SNAPSHOT_SKIP", "HQ_GIT_NAME",
+               "HQ_GIT_EMAIL", "HQ_REPOS_FILE", "HQ_SCAN_ROOTS", "HQ_SURFACE")
+CONFIG_HEADER = "# HQ settings for this machine. Change them with `hq config set <KEY> <value>`; lines you add yourself are kept."
+
+
+def env_file_value(v):
+    """A value as one line of the machine file: bare when plain, quoted otherwise."""
+    if "\n" in v or "\r" in v:
+        die("a setting is a single line")
+    if v == "" or re.fullmatch(r"[A-Za-z0-9._/@+:,*-]+", v):
+        return v
+    if '"' not in v:
+        return f'"{v}"'
+    if "'" not in v:
+        return f"'{v}'"
+    die("a value cannot contain both kinds of quotes")
+
+
+def write_machine_setting(ctx, key, value):
+    """Set (or with value None remove) one key in the machine file, leaving every other line as it was.
+    Returns True when the file changed."""
+    path = ctx.config_file
+    if path.exists() and not path.is_file():
+        die(f"{path} is not a file (HQ_CONFIG points at it), so there is no machine file to change")
+    target = path.resolve()  # write through a symlinked env file, not over the link
+    old = target.read_bytes().decode("utf-8") if target.is_file() else ""
+    pat = re.compile(r"^([ \t]*)(export[ \t]+)?" + re.escape(key) + r"[ \t]*=")
+    out, done = [], False
+    for line in old.splitlines(keepends=True):
+        m = pat.match(line)
+        if not m:
+            out.append(line)
+            continue
+        if done or value is None:
+            continue  # a duplicate line for the same key, or the line being removed
+        end = line[len(line.rstrip("\r\n")):]
+        out.append(f"{m.group(1)}{m.group(2) or ''}{key}={env_file_value(value)}{end or chr(10)}")
+        done = True
+    if value is not None and not done:
+        if not old:
+            out.append(CONFIG_HEADER + "\n")
+        elif not old.endswith("\n"):
+            out.append("\n")
+        out.append(f"{key}={env_file_value(value)}\n")
+    new = "".join(out)
+    if new == old:
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".hq-tmp")
+    tmp.write_bytes(new.encode("utf-8"))
+    if target.exists():
+        shutil.copymode(target, tmp)
+    os.replace(tmp, target)
+    return True
+
+
+def cmd_config(ctx, a):
+    if a.action in ("set", "unset"):
+        key = (a.key or "").strip()
+        if key not in CONFIG_KEYS:
+            die(f"unknown setting '{key}'. hq config {a.action} takes one of: {', '.join(CONFIG_KEYS)}")
+        if a.action == "set" and a.value is None:
+            die(f"hq config set {key} <value>  (an empty value: \"\")")
+        changed = write_machine_setting(ctx, key, a.value if a.action == "set" else None)
+        done = "set" if a.action == "set" else "removed"
+        print(f"{key} {done} in {tilde(ctx.config_file)}" if changed else f"{key}: {tilde(ctx.config_file)} already had that")
+        return
+    rows = [("HQ_CONFIG", tilde(ctx.config_file) + ("" if ctx.config_file.exists() else " (missing: run install.sh)"),
+             "environment" if os.environ.get("HQ_CONFIG") else "default")]
+    rows += [(k, *ctx.settings.get(k, ("", "unset"))) for k in CONFIG_KEYS]
+    extra = [k for k in SURFACES if k not in BUILTIN_SURFACES]
+    rows.append(("surfaces", ", ".join(extra), "repo config" if extra else "unset"))
+    engine = ctx.repo_config.get("engine") if isinstance(ctx.repo_config.get("engine"), dict) else {}
+    rows.append(("engine.source", engine.get("source") or DEFAULT_ENGINE_SOURCE, "repo config" if engine.get("source") else "default"))
+    for k, v, src in rows:
+        print(f"{k:<19} {v or '-'}  ({src})")
+
+
 def cmd_whoami(ctx, a):
     print(f"agent    {ctx.agent}" + ("  (tool guessed from the environment)" if ctx.surface and ctx.surface_guessed else ""))
     tool = ctx.surface_error or (surface_label(ctx.surface) if ctx.surface else "unknown: pass -s <tool>")
@@ -2295,6 +2389,7 @@ Keep it healthy
   hq pending         updates not yet folded into the pages;  hq compiled <path>... marks them
   hq lint            stale, broken or orphaned things      hq build [--commit]  regenerate the views
   hq upgrade [--ref <tag>] [--dry-run]   take a newer engine release: only the files in .hq/engine-files change
+  hq config [set|unset <KEY> [<value>]]  every setting and where it comes from; set one for this machine
   hq whoami | hq doctor | hq path | hq version
 Who wrote what: every write records person-tool@machine. Tools (-s): {surface_choices()}
 Without a shell, end your reply with an `hq` block (see AGENTS.md) and someone relays it: hq log --from-block
@@ -2398,6 +2493,10 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=40)
     sub.add_parser("lint", parents=[common])
     sub.add_parser("whoami", parents=[common])
+    p = sub.add_parser("config", parents=[common])
+    p.add_argument("action", nargs="?", choices=("set", "unset"))
+    p.add_argument("key", nargs="?")
+    p.add_argument("value", nargs="?")
     p = sub.add_parser("upgrade", parents=[common])
     p.add_argument("--ref", help="a tag or branch at the engine source (default: its newest vX.Y.Z tag)")
     p.add_argument("--source", help="the engine repo (default: engine.source in .hq/config.json, else the public one)")
@@ -2421,7 +2520,7 @@ def main(argv=None):
     handlers = {"log": cmd_log, "new": cmd_new, "set": cmd_set, "save": cmd_save, "context": cmd_context,
                 "msg": cmd_msg, "inbox": cmd_inbox, "ack": cmd_ack, "sync": cmd_sync, "snapshot": cmd_snapshot,
                 "build": cmd_build, "pending": cmd_pending, "compiled": cmd_compiled, "find": cmd_find,
-                "lint": cmd_lint, "whoami": cmd_whoami, "upgrade": cmd_upgrade, "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
+                "lint": cmd_lint, "whoami": cmd_whoami, "config": cmd_config, "upgrade": cmd_upgrade, "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
     handlers[a.cmd](ctx, a)
 
 

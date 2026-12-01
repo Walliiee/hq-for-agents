@@ -203,7 +203,7 @@ command -v python3 >/dev/null || { echo "install.sh: python3 is missing (xcode-s
 [ -d "$HQ_DIR/.git" ] || { echo "install.sh: $HQ_DIR is not a git clone of HQ" >&2; exit 1; }
 
 # --- identity ----------------------------------------------------------------------------
-existing() { [ -f "$CFG" ] && sed -n "s/^$1=//p" "$CFG" | tail -1 | sed -e 's/^"//' -e 's/"$//' || true; }
+existing() { [ -f "$CFG" ] && sed -n "s/^$1=//p" "$CFG" | tail -1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//" || true; }
 [ -n "$WHO" ] || WHO="$(existing HQ_WHO)"
 if [ -z "$WHO" ]; then
   full="$(id -F 2>/dev/null || true)"; WHO="${full%% *}"; [ -n "$WHO" ] || WHO="$USER"
@@ -232,22 +232,16 @@ fi
 [ -n "$GIT_NAME" ] || GIT_NAME="$WHO"
 ACCOUNTS="$(claude_accounts "$(existing HQ_CLAUDE_ACCOUNTS)")"
 
+# The keys this script manages go through `hq config set`, which changes only those lines: anything else
+# in the file (HQ_SNAPSHOT_SKIP, HQ_REPOS_FILE, comments) stays exactly as it was.
 mkdir -p "$CFG_DIR"
-# Keys this script manages are rewritten; any other line you added (HQ_SNAPSHOT_SKIP, HQ_REPOS_FILE, ...) is kept.
-MANAGED='^(# HQ identity for this machine|HQ_DIR=|HQ_WHO=|HQ_MACHINE=|HQ_GIT_NAME=|HQ_GIT_EMAIL=|HQ_CLAUDE_ACCOUNTS=)'
-kept="$( [ -f "$CFG" ] && grep -Ev "$MANAGED" "$CFG" | sed -e '/^[[:space:]]*$/d' || true)"
-new_cfg="# HQ identity for this machine, written by install.sh in your HQ clone. Rerun it to change.
-HQ_DIR=$HQ_DIR
-HQ_WHO=$WHO
-HQ_MACHINE=$MACHINE
-HQ_GIT_NAME=\"$GIT_NAME\"
-HQ_GIT_EMAIL=$GIT_EMAIL"
-[ -z "$ACCOUNTS" ] || new_cfg="$new_cfg
-HQ_CLAUDE_ACCOUNTS=\"$ACCOUNTS\""
-[ -z "$kept" ] || new_cfg="$new_cfg
-$kept"
-if [ "$(cat "$CFG" 2>/dev/null || true)" != "$new_cfg" ]; then
-  printf '%s\n' "$new_cfg" > "$CFG"; note "wrote $CFG ($WHO on $MACHINE, commits as $GIT_NAME <${GIT_EMAIL:-unset}>)"
+before="$(cat "$CFG" 2>/dev/null || true)"
+cfg() { HQ_CONFIG="$CFG" HQ_DIR="$HQ_DIR" python3 "$HQ_DIR/bin/hq" config "$@" >/dev/null; }
+cfg set HQ_DIR "$HQ_DIR"; cfg set HQ_WHO "$WHO"; cfg set HQ_MACHINE "$MACHINE"
+cfg set HQ_GIT_NAME "$GIT_NAME"; cfg set HQ_GIT_EMAIL "$GIT_EMAIL"
+if [ -n "$ACCOUNTS" ]; then cfg set HQ_CLAUDE_ACCOUNTS "$ACCOUNTS"; else cfg unset HQ_CLAUDE_ACCOUNTS; fi
+if [ "$(cat "$CFG" 2>/dev/null || true)" != "$before" ]; then
+  note "wrote $CFG ($WHO on $MACHINE, commits as $GIT_NAME <${GIT_EMAIL:-unset}>)"
   [ -z "$ACCOUNTS" ] || note "Claude Code accounts: $ACCOUNTS"
 fi
 git -C "$HQ_DIR" config pull.rebase true
