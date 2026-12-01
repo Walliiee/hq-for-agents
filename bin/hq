@@ -31,7 +31,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 TYPES = ("progress", "done", "decision", "blocker", "handoff", "learning", "idea")
 STATUSES = ("active", "waiting", "paused", "done", "idea", "dropped")
@@ -58,6 +58,16 @@ SURFACES = {
 CHAT_SURFACES = ("claude-app", "chatgpt", "grok-app", "gemini-app")
 BUILTIN_SURFACES = tuple(SURFACES)  # before .hq/config.json adds the owner's own tools
 PROTOCOL_SOURCE = "engine/protocol.md"  # the shared protocol; `hq build` copies it into AGENTS.md
+ENGINE_FILES = ".hq/engine-files"  # the paths the engine owns; `hq upgrade` replaces exactly these
+DEFAULT_ENGINE_SOURCE = "https://github.com/Walliiee/hq-for-agents.git"  # override: "engine": {"source": ...}
+# What this engine owns (kept equal to .hq/engine-files; a test checks). An upgrade may replace these even in an HQ
+# that has no .hq/engine-files yet; any other path a new release claims must not exist yet.
+BUILTIN_ENGINE_PATHS = ("bin/hq", "install.sh", "engine/", "tests/", "skills/hq/", ".claude-plugin/",
+                        ".github/workflows/test.yml", ".gitattributes", "system/compile.md", "system/connect.md",
+                        "system/how-hq-works.md", "system/lint.md", "system/mailbox.md", "system/surfaces.md")
+# The owner's data: no engine release may ever claim these, or anything inside or around them.
+OWNER_PATHS = ("areas", "updates", "learnings", "mailbox", "machines", "sources", ".hq", "AGENTS.md",
+               "now.md", "index.md", "log.md")
 PROGRESS_GAP_HOURS = 8  # one agent's progress updates on one project come at least this far apart
 DEFAULT_SNAPSHOT_SKIP = "*brain*,*private*"  # private repos never show in snapshots; set your own in .hq/config.json
 GENERATED = "<!-- hq:generated -->"
@@ -2079,6 +2089,190 @@ def cmd_merge_driver(ctx, a):
     sys.exit(0 if r.returncode == 0 else 1)
 
 
+# ---------------------------------------------------------------- upgrade
+
+def version_key(v):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", (v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def engine_paths(root):
+    """The engine-owned paths listed in .hq/engine-files (a trailing / marks a folder)."""
+    f = Path(root) / ENGINE_FILES
+    if not f.is_file():
+        return []
+    out = []
+    for line in read(f).splitlines():
+        p = line.strip()
+        if not p or p.startswith("#"):
+            continue
+        bare = p.rstrip("/")
+        parts = Path(bare).parts
+        if not bare or os.path.isabs(bare) or ".." in parts or parts[0] in (".git", ".") or bare == ENGINE_FILES:
+            die(f"{ENGINE_FILES} lists a path hq will not touch: {p}")
+        for o in OWNER_PATHS:
+            if bare == o or bare.startswith(o + "/") or o.startswith(bare + "/"):
+                die(f"{ENGINE_FILES} lists {p}, which belongs to the owner; hq will not let the engine replace it")
+        out.append(p)
+    return out
+
+
+def symlink_in(root, rel):
+    """The first symbolic link on the way from root to root/rel (rel itself included), or None."""
+    cur = Path(root)
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return cur
+    return None
+
+
+def unsafe_links(cand, root, paths):
+    """Symbolic links an upgrade could write through (in this HQ) or copy (from the new release)."""
+    bad = []
+    for p in paths + [ENGINE_FILES]:
+        bare = p.rstrip("/")
+        for base in (root, cand):
+            hit = symlink_in(base, bare)
+            if hit:
+                bad.append(str(hit))
+        src = cand / bare
+        if src.is_dir() and not src.is_symlink():
+            for d, dirs, files in os.walk(src, followlinks=False):
+                bad += [os.path.join(d, n) for n in dirs + files if os.path.islink(os.path.join(d, n))]
+    return bad
+
+
+def latest_release(source):
+    """The highest vX.Y.Z tag at the engine source, or None when it has no release tags."""
+    r = run(["git", "ls-remote", "--tags", "--refs", source], timeout=60)
+    if r.returncode != 0:
+        die(f"cannot reach the engine source {source}: {(r.stderr or r.stdout).strip()[:200]}")
+    tags = [line.split("refs/tags/", 1)[1] for line in r.stdout.splitlines() if "refs/tags/" in line]
+    ranked = sorted((version_key(t), t) for t in tags if version_key(t))
+    return ranked[-1][1] if ranked else None
+
+
+def same_file(a, b):
+    return a.is_file() and b.is_file() and a.read_bytes() == b.read_bytes() and os.access(a, os.X_OK) == os.access(b, os.X_OK)
+
+
+def engine_changes(cand, root, paths):
+    """Repo-relative files that differ between the candidate engine and this HQ, over the engine-owned paths."""
+    changed = set()
+    for p in paths + [ENGINE_FILES]:
+        bare = p.rstrip("/")
+        if p.endswith("/"):
+            names = set()
+            for base in (cand / bare, root / bare):
+                if base.is_dir():
+                    names |= {x.relative_to(base).as_posix() for x in base.rglob("*") if x.is_file()}
+            changed |= {f"{bare}/{n}" for n in names if not same_file(cand / bare / n, root / bare / n)}
+        elif not same_file(cand / bare, root / bare) and ((cand / bare).exists() or (root / bare).exists()):
+            changed.add(bare)
+    return sorted(changed)
+
+
+def cmd_upgrade(ctx, a):
+    """Take a newer engine release: fetch it, test it in isolation, then replace only the engine-owned files."""
+    require_surface(ctx)
+    ensure_repo(ctx, write=False)
+    engine = ctx.repo_config.get("engine") if isinstance(ctx.repo_config.get("engine"), dict) else {}
+    source = a.source or str(engine.get("source") or "") or DEFAULT_ENGINE_SOURCE
+    live_paths = engine_paths(ctx.root)  # empty in an HQ older than .hq/engine-files; the new engine's list rules
+    dirty = changed_paths(ctx, [p.rstrip("/") for p in live_paths + [ENGINE_FILES]])
+    if dirty:
+        die("these engine files have uncommitted edits: " + ", ".join(dirty) + ". An upgrade replaces them, so "
+            "commit them elsewhere or discard them (git -C " + str(ctx.root) + " checkout -- <file>) first.")
+    ref = a.ref or latest_release(source)
+    with tempfile.TemporaryDirectory(prefix="hq-upgrade-") as tmp:
+        cand = Path(tmp) / "engine"
+        r = run(["git", "clone", "-q", "--depth", "1", *(["--branch", ref] if ref else []), source, str(cand)], timeout=300)
+        if r.returncode != 0:
+            die(f"cannot fetch {ref or 'the default branch'} from {source}: {(r.stderr or r.stdout).strip()[:300]}")
+        m = re.search(r'^VERSION = "([^"]+)"', read(cand / "bin" / "hq") if (cand / "bin" / "hq").is_file() else "", re.M)
+        if not m or not (cand / ENGINE_FILES).is_file():
+            die(f"{source} at {ref or 'its default branch'} is not an HQ engine (no bin/hq VERSION or {ENGINE_FILES})")
+        new_version = m.group(1)
+        new_paths = engine_paths(cand)
+        known = {p.rstrip("/") for p in live_paths} | {p.rstrip("/") for p in BUILTIN_ENGINE_PATHS}
+        claimed = [p for p in new_paths if p.rstrip("/") not in known and (ctx.root / p.rstrip("/")).exists()]
+        if claimed:
+            die(f"the new engine claims {', '.join(claimed)}, which this HQ already has as its own files; nothing was changed")
+        links = unsafe_links(cand, ctx.root, new_paths)
+        if links:
+            die("an upgrade will not write through or copy symbolic links: " + ", ".join(links) + "; nothing was changed")
+        changes = engine_changes(cand, ctx.root, new_paths)
+        label = f"{VERSION} -> {new_version} ({ref or 'default branch'} from {source})"
+        if not changes:
+            print(f"upgrade: already current at {new_version}; nothing to change")
+            return
+        if not a.ref and version_key(new_version) and version_key(VERSION) and version_key(new_version) < version_key(VERSION):
+            print(f"upgrade: this HQ runs {VERSION}, newer than the latest release {new_version}; nothing to do "
+                  "(pass --ref to move to a specific version)")
+            return
+        print(f"upgrade: {label}\n  " + "\n  ".join(changes))
+        gone = sorted(set(p.rstrip("/") for p in live_paths) - set(p.rstrip("/") for p in new_paths))
+        if gone:
+            print("  no longer engine-owned, left as they are: " + ", ".join(gone))
+        if a.dry_run:
+            print("upgrade: dry run, nothing changed")
+            return
+        print("upgrade: running the new engine's tests in isolation (this takes a minute)...", flush=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HQ_")}
+        try:
+            t = subprocess.run(["bash", "tests/test_hq.sh", sys.executable], cwd=str(cand), env=env,
+                               capture_output=True, encoding="utf-8", errors="replace", timeout=1800)
+            tests_ok, tests_out = t.returncode == 0, (t.stdout or "") + (t.stderr or "")
+        except (subprocess.TimeoutExpired, OSError) as e:
+            tests_ok, tests_out = False, str(e)
+        if not tests_ok:
+            tail = "\n".join(tests_out.strip().splitlines()[-15:])
+            die(f"the new engine's tests failed, so nothing was changed:\n{tail}")
+        print("upgrade: tests passed")
+        try:
+            ensure_repo(ctx, write=False)
+            with Lock(ctx):
+                ensure_repo(ctx)
+                dirty = changed_paths(ctx, [p.rstrip("/") for p in live_paths + new_paths + [ENGINE_FILES]])
+                if dirty:
+                    die("engine files changed while the tests ran: " + ", ".join(dirty) + "; nothing was changed")
+                pulled = pull(ctx)
+                if pulled.startswith(("conflict:", "error:")):
+                    die(f"cannot bring this HQ up to date first ({pulled}); nothing was changed. Run hq sync.")
+                touched = [p.rstrip("/") for p in new_paths] + [ENGINE_FILES]
+                links = unsafe_links(cand, ctx.root, new_paths)
+                if links:
+                    die("an upgrade will not write through symbolic links: " + ", ".join(links) + "; nothing was changed")
+                try:
+                    for p in new_paths + [ENGINE_FILES]:
+                        bare = p.rstrip("/")
+                        src, dst = cand / bare, ctx.root / bare
+                        if p.endswith("/"):
+                            if dst.is_dir():
+                                shutil.rmtree(dst)
+                            if src.is_dir():
+                                shutil.copytree(src, dst, symlinks=True)
+                        elif src.is_file():
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src, dst, follow_symlinks=False)
+                        elif dst.is_file():
+                            dst.unlink()  # the new engine no longer ships it
+                    commit(ctx, touched, f"hq: upgrade engine to {new_version} ({ctx.agent})")
+                except BaseException:
+                    present = [p for p in touched if git(ctx, "ls-files", "--", p).stdout.strip()]
+                    if present:
+                        git(ctx, "checkout", "HEAD", "--", *present)
+                    git(ctx, "clean", "-fdq", "--", *touched)
+                    raise
+        except (NotWritable, PermissionError) as e:
+            die(f"cannot write to {ctx.root} from here ({e}); nothing was changed")
+    print(f"upgrade: engine files committed; rebuilding the views with {new_version}", flush=True)
+    os.environ["HQ_DIR"] = str(ctx.root)
+    new_hq = str(ctx.root / "bin" / "hq")
+    os.execv(sys.executable, [sys.executable, new_hq, "build", "--commit", "-s", ctx.surface])
+
+
 HELP = f"""hq {VERSION}: the door into HQ (shared progress and knowledge across machines, tools and agents)
 
 Read (on need: when asked where something stands or what another agent did, or to continue handed-over work)
@@ -2100,6 +2294,7 @@ Keep it healthy
   hq snapshot        refresh this machine's repo state (--discover to rescan)
   hq pending         updates not yet folded into the pages;  hq compiled <path>... marks them
   hq lint            stale, broken or orphaned things      hq build [--commit]  regenerate the views
+  hq upgrade [--ref <tag>] [--dry-run]   take a newer engine release: only the files in .hq/engine-files change
   hq whoami | hq doctor | hq path | hq version
 Who wrote what: every write records person-tool@machine. Tools (-s): {surface_choices()}
 Without a shell, end your reply with an `hq` block (see AGENTS.md) and someone relays it: hq log --from-block
@@ -2203,6 +2398,10 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=40)
     sub.add_parser("lint", parents=[common])
     sub.add_parser("whoami", parents=[common])
+    p = sub.add_parser("upgrade", parents=[common])
+    p.add_argument("--ref", help="a tag or branch at the engine source (default: its newest vX.Y.Z tag)")
+    p.add_argument("--source", help="the engine repo (default: engine.source in .hq/config.json, else the public one)")
+    p.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
     sub.add_parser("doctor", parents=[common])
     sub.add_parser("path", parents=[common])
     p = sub.add_parser("merge-driver")
@@ -2222,7 +2421,7 @@ def main(argv=None):
     handlers = {"log": cmd_log, "new": cmd_new, "set": cmd_set, "save": cmd_save, "context": cmd_context,
                 "msg": cmd_msg, "inbox": cmd_inbox, "ack": cmd_ack, "sync": cmd_sync, "snapshot": cmd_snapshot,
                 "build": cmd_build, "pending": cmd_pending, "compiled": cmd_compiled, "find": cmd_find,
-                "lint": cmd_lint, "whoami": cmd_whoami, "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
+                "lint": cmd_lint, "whoami": cmd_whoami, "upgrade": cmd_upgrade, "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
     handlers[a.cmd](ctx, a)
 
 

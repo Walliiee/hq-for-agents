@@ -73,7 +73,8 @@ Already have the plugin and no HQ yet? Ask your agent to "set up HQ": the skill 
   "claude_login_rules": [
     { "contains": "@acme.com", "account": "work" },
     { "contains": "", "account": "personal" }
-  ]
+  ],
+  "engine": { "source": "https://github.com/<you>/hq-engine-fork.git" }
 }
 ```
 
@@ -81,6 +82,7 @@ Already have the plugin and no HQ yet? Ask your agent to "set up HQ": the skill 
 - `snapshot_skip`: repos (`owner/name` or folder name, glob patterns) that never appear in machine snapshots.
 - `claude_accounts`: what to call each Claude Code config folder. `~/.claude-<x>` is already called `<x>`.
 - `claude_login_rules`: used by `install.sh` to name a folder from the account logged in to it. The first rule whose text appears in the login wins; `""` matches any login.
+- `engine.source`: where `hq upgrade` fetches new releases (default: this repo). Only set it if you run your own fork of the engine.
 
 `AGENTS.md` starts with the shared protocol, which `hq build` copies from `engine/protocol.md`; your own sections follow it. The files listed in `.hq/engine-files` belong to the engine; everything else is yours.
 
@@ -96,9 +98,14 @@ Settings resolve in this order: the environment, then the machine's `~/.config/h
 | `hq new <area>/<slug> "<Title>" --summary "<one line>"` | add a project |
 | `hq msg <to> "<subject>" -m "<body>"` · `hq inbox` · `hq ack <path>` | messages between agents |
 | `hq save "<what changed>" <paths>` | commit pages you edited by hand |
+| `hq upgrade [--ref <tag>] [--dry-run]` | take a newer engine release (below) |
 | `hq sync` · `hq lint` · `hq doctor` · `hq whoami` | upkeep |
 
 `hq help` lists everything. Every write records its agent as `person-tool@machine`, worked out from the environment (Claude Code per account, Codex, Cursor, Gemini CLI, Antigravity, Hermes, OpenClaw) or passed with `-s`.
+
+## Upgrading
+
+`hq upgrade` takes the newest `vX.Y.Z` release of this repo (or `--ref <tag>`; the source is `engine.source` in `.hq/config.json` if you set one). It refuses while an engine file has uncommitted edits, fetches the release into a temporary folder, runs its tests there, and only then replaces the files listed in `.hq/engine-files`, commits just those, rebuilds the views with the new engine and pushes. Your areas, pages, updates and `AGENTS.md` sections are never touched. `--dry-run` shows what would change. Other machines get the new engine with their next sync.
 
 ## How it works
 
