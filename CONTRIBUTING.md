@@ -17,7 +17,7 @@ Thanks for helping. HQ stays small on purpose: one Python file with no dependenc
 
 ## Before a pull request
 
-- Run `bash tests/test_hq.sh` (and `bash tests/test_hq.sh python3.9` if you have it): every check passes. CI runs it on Ubuntu and macOS with Python 3.9 and 3.13.
+- Run `bash tests/test_hq.sh` (and `bash tests/test_hq.sh python3.9` if you have it): every check passes. CI runs it on macOS with Python 3.9 (the system `python3` on a Mac) and 3.13, and on Ubuntu with 3.10 and 3.13.
 - A behaviour change comes with a check in `tests/test_hq.sh`.
 - Keep `bin/hq` standard-library only and Python 3.9 compatible.
 - Never commit a real HQ's content (updates, machine snapshots, names) in a fixture or an issue: snapshots list local repos and their state.
