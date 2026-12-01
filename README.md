@@ -112,7 +112,7 @@ Agents without a shell (chat apps) end their reply with an `hq` block that any a
 bash tests/test_hq.sh
 ```
 
-Two simulated machines share one bare remote: concurrent writes, merges, handoffs, messages, identity, config precedence and `install.sh` in a throwaway home folder. CI runs it on Ubuntu and macOS with Python 3.9 and 3.13.
+Two simulated machines share one bare remote: concurrent writes, merges, handoffs, messages, identity, config precedence and `install.sh` in a throwaway home folder. CI runs it on macOS with Python 3.9 (the system `python3` on a Mac) and 3.13, and on Ubuntu with 3.10 and 3.13.
 
 ## Contributing
 
