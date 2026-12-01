@@ -96,7 +96,7 @@ Connecting each tool is described in `~/hq/system/connect.md`.
 
 ## Upkeep, only when asked
 
-"Compile HQ" means following `~/hq/system/compile.md`. "Lint HQ" means `~/hq/system/lint.md`.
+"Compile HQ" means following `~/hq/system/compile.md`. "Lint HQ" means `~/hq/system/lint.md`. "Upgrade HQ" means `hq upgrade --dry-run`, showing the owner what would change, then `hq upgrade` once they agree: it replaces only the engine's own files, and only after the new release's tests pass.
 
 ## Done when
 

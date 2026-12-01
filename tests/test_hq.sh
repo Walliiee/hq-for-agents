@@ -29,7 +29,7 @@ git init -q --bare -b main "$T/remote.git"
 mkdir -p "$T/seed/bin" "$T/seed/areas/work"
 cp "$SRC/bin/hq" "$SRC/install.sh" "$T/seed/bin/" && mv "$T/seed/bin/install.sh" "$T/seed/install.sh"; cp "$SRC/.gitattributes" "$T/seed/"
 mkdir -p "$T/seed/system" "$T/seed/.hq" "$T/seed/engine" && cp "$SRC/system/snippet.md" "$T/seed/system/"
-cp "$SRC/AGENTS.md" "$T/seed/" && cp "$SRC/engine/protocol.md" "$T/seed/engine/"
+cp "$SRC/AGENTS.md" "$T/seed/" && cp "$SRC/engine/protocol.md" "$T/seed/engine/" && cp "$SRC/.hq/engine-files" "$T/seed/.hq/"
 # the repo's own settings: a company repo pattern to skip, one extra tool, a Claude folder name and a login rule
 cat > "$T/seed/.hq/config.json" <<EOF
 {
@@ -286,6 +286,42 @@ mkdir -p "$T/phome/Library/LaunchAgents" && echo old > "$T/phome/Library/LaunchA
 pinst "$T/P" "https://github.com/acme/public-hq.git" "$T/phome" --sync 5; rc=$?
 check "a public remote is not synced" '[ "$rc" = 0 ] && grep -q "NOT SYNCED: .* is a public repo" "$T/pinst.out" && [ -z "$(ls "$T/P/machines/" 2>/dev/null | grep pub)" ]'
 check "a public remote loses an old sync job" '[ ! -e "$T/phome/Library/LaunchAgents/local.hq.sync.plist" ] && grep -q "^bootout" "$T/launchctl.calls" && ! grep -q "^bootstrap" "$T/launchctl.calls"'
+
+echo "== hq upgrade: only engine files change, and only after the new engine's tests pass"
+# a fake engine source: this engine as v9.9.9 with a protocol change and a stub test suite,
+# plus a branch whose tests fail
+E="$T/engine-src"; mkdir -p "$E"
+( cd "$SRC" && tar --exclude=.git -cf - . ) | ( cd "$E" && tar -xf - )
+( cd "$E" && perl -pi -e 's/^VERSION = ".*"$/VERSION = "9.9.9"/' bin/hq && echo "Protocol marker two." >> engine/protocol.md \
+  && printf '#!/bin/bash\necho "candidate tests ran"\n' > tests/test_hq.sh \
+  && git init -q -b main && git config user.email t@e.x && git config user.name t && git add -A && git commit -qm v9.9.9 && git tag v9.9.9 \
+  && git checkout -qb broken && printf '#!/bin/bash\necho "candidate tests broke"; exit 1\n' > tests/test_hq.sh && git commit -qam broken && git checkout -q main )
+export GIT_ALLOW_PROTOCOL=file  # the upgrade must only ever reach the fake source, never the network
+A sync >/dev/null 2>&1
+( cd "$T/A" && E="$E" perl -0pi -e 's/\{\n/{\n  "engine": {"source": "$ENV{E}"},\n/' .hq/config.json )
+A save "engine source for the upgrade test" .hq/config.json -s claude-code >/dev/null 2>&1
+check "the engine source is set in the repo config" 'grep -q "engine-src" "$T/A/.hq/config.json"'
+head0=$(git -C "$T/A" rev-parse HEAD)
+echo "# a local edit" >> "$T/A/install.sh"
+out=$(A upgrade -s claude-code 2>&1); check "uncommitted edits to an engine file are refused" '[[ "$out" == *"uncommitted edits: install.sh"* ]] && [ "$(git -C "$T/A" rev-parse HEAD)" = "$head0" ]'
+git -C "$T/A" checkout -q -- install.sh
+out=$(A upgrade --ref broken -s claude-code 2>&1); echo "$out" | tail -2 | sed 's/^/    /'
+check "failing candidate tests change nothing" '[[ "$out" == *"tests failed"* ]] && [ -z "$(git -C "$T/A" status --porcelain)" ] && [ "$(git -C "$T/A" rev-parse HEAD)" = "$head0" ] && ! grep -q 9.9.9 "$T/A/bin/hq"'
+out=$(A upgrade --dry-run -s claude-code 2>&1)
+check "--dry-run lists the changes and changes nothing" '[[ "$out" == *"-> 9.9.9"* && "$out" == *"bin/hq"* && "$out" == *"engine/protocol.md"* && "$out" == *"dry run"* ]] && [ -z "$(git -C "$T/A" status --porcelain)" ]'
+( cd "$T/A" && perl -pi -e 's/Note one, edited on B\./Note one, edited on B, unsaved on A./' areas/work/app.md )
+out=$(A upgrade -s claude-code 2>&1); echo "$out" | tail -3 | sed 's/^/    /'
+check "the upgrade lands the newest release" '[ "$(A version)" = "hq 9.9.9" ] && [[ "$out" == *"tests passed"* ]]'
+up=$(git -C "$T/A" log --format=%H --grep "upgrade engine to 9.9.9" -1)
+check "the upgrade commit touches only engine-owned paths" '[ -n "$up" ] && ! git -C "$T/A" show --name-only --format= "$up" | grep -vqE "^(bin/hq|install.sh|engine/|tests/|skills/hq/|\.claude-plugin/|\.github/workflows/test.yml|\.gitattributes|system/(compile|connect|how-hq-works|lint|mailbox|surfaces)\.md|\.hq/engine-files)"'
+check "owner text is untouched" 'grep -q "edited on A" "$T/A/AGENTS.md" && grep -q "Intro line." "$T/A/areas/work/README.md"'
+check "unsaved edits elsewhere stay unsaved" 'grep -q "unsaved on A" "$T/A/areas/work/app.md" && git -C "$T/A" status --porcelain | grep -q "areas/work/app.md"'
+check "the new engine rebuilt AGENTS.md and pushed" 'blk "$T/A/AGENTS.md" | grep -q "Protocol marker two." && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'
+B sync >/dev/null 2>&1
+check "the other machine runs the new engine after a sync" '[ "$(B version)" = "hq 9.9.9" ] && blk "$T/B/AGENTS.md" | grep -q "Protocol marker two."'
+out=$(A upgrade -s claude-code 2>&1); check "a second upgrade finds nothing to do" '[[ "$out" == *"already current at 9.9.9"* ]]'
+git -C "$T/A" checkout -q -- areas/work/app.md
+unset GIT_ALLOW_PROTOCOL
 
 echo
 echo "PASS $PASS  FAIL $FAIL   (sandbox: $T)"

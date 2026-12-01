@@ -11,7 +11,7 @@ The mechanics behind `hq`: what each file is, how status is worked out, and why 
 | `areas/<area>/<project>.md` | A project page. Frontmatter `title`, `area`, `summary`, `repo` (`owner/name`), `where` (`machine:path`), `links`, and `archived` (why it is no longer tracked in HQ; set with `hq set`). The block between `<!-- hq:live -->` markers is generated; About and Notes are written by hand. A project that outgrows one page becomes `areas/<area>/<project>/README.md`. | people and agents, plus `hq build` |
 | `learnings/<slug>.md` | A durable learning: The learning, How to apply, Evidence. `hq log learning` creates one; a compile pass merges duplicates. | `hq log learning`, agents |
 | `AGENTS.md` | The schema every agent follows. The block between `<!-- hq:protocol -->` markers is copied from `engine/protocol.md`, with the list of tools filled in; the sections after it (areas, what stays out of HQ) are the owner's. | the owner, plus `hq build` |
-| `engine/protocol.md`, `.hq/engine-files` | The shared protocol, and the list of paths the engine owns (`hq upgrade` replaces only those). | the engine |
+| `engine/protocol.md`, `.hq/engine-files` | The shared protocol, and the list of paths the engine owns (`hq upgrade` replaces only those, after the new release's tests pass in a temporary folder). | the engine, through `hq upgrade` |
 | `now.md`, `index.md`, `machines/README.md` | Generated views. | `hq build` only |
 | `log.md` | One line per update, edit, message or maintenance pass, appended. | `hq` only |
 | `machines/<who>-<machine>.json` | That machine's local repo state. Repos matching `snapshot_skip` in `.hq/config.json` (or `HQ_SNAPSHOT_SKIP`; default `*brain*,*private*`) are left out. | `hq snapshot` on that machine |
