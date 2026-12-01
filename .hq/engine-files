@@ -1,0 +1,16 @@
+# Paths the HQ engine owns: `hq upgrade` replaces exactly these. Everything else is yours,
+# including AGENTS.md outside its generated hq:protocol block. A path ending in / is a whole folder.
+bin/hq
+install.sh
+engine/
+tests/
+skills/hq/
+.claude-plugin/
+.github/workflows/test.yml
+.gitattributes
+system/compile.md
+system/connect.md
+system/how-hq-works.md
+system/lint.md
+system/mailbox.md
+system/surfaces.md

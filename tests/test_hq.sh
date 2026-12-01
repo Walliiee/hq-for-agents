@@ -28,7 +28,8 @@ git init -q -b main "$T/code/my-brain" && ( cd "$T/code/my-brain" && git config 
 git init -q --bare -b main "$T/remote.git"
 mkdir -p "$T/seed/bin" "$T/seed/areas/work"
 cp "$SRC/bin/hq" "$SRC/install.sh" "$T/seed/bin/" && mv "$T/seed/bin/install.sh" "$T/seed/install.sh"; cp "$SRC/.gitattributes" "$T/seed/"
-mkdir -p "$T/seed/system" "$T/seed/.hq" && cp "$SRC/system/snippet.md" "$T/seed/system/"
+mkdir -p "$T/seed/system" "$T/seed/.hq" "$T/seed/engine" && cp "$SRC/system/snippet.md" "$T/seed/system/"
+cp "$SRC/AGENTS.md" "$T/seed/" && cp "$SRC/engine/protocol.md" "$T/seed/engine/"
 # the repo's own settings: a company repo pattern to skip, one extra tool, a Claude folder name and a login rule
 cat > "$T/seed/.hq/config.json" <<EOF
 {
@@ -226,6 +227,26 @@ echo "== settings from the repo config, and the environment winning over it"
 out=$(A whoami -s my-bot 2>&1); check "a tool added in .hq/config.json is accepted" '[[ "$out" == *"alex-my-bot@mba"* && "$out" == *"My own bot"* ]]'
 out=$(A snapshot -s claude-code 2>&1); check "snapshot_skip comes from the repo config" '[[ "$out" == *"skipping acme/*, *brain*"* ]]'
 out=$(HQ_SNAPSHOT_SKIP=none A snapshot -s claude-code 2>&1); check "the environment wins over the repo config" '[[ "$out" == *"skipping none"* ]]'
+
+echo "== AGENTS.md: the shared protocol block"
+blk() { sed -n '/<!-- hq:protocol -->/,/<!-- \/hq:protocol -->/p' "$1"; }
+check "the protocol block is filled from engine/protocol.md" 'blk "$T/A/AGENTS.md" | grep -q "^## Read on need, never routinely" && ! blk "$T/A/AGENTS.md" | grep -q "The shared HQ protocol"'
+check "the block lists the tools, with the repo's own" 'blk "$T/A/AGENTS.md" | grep -q "\`codex\` · \`cursor\`" && blk "$T/A/AGENTS.md" | grep -q "\`my-bot\` (My own bot)"'
+check "the owner's sections stay outside the block" '! blk "$T/A/AGENTS.md" | grep -q "^## Areas" && grep -q "^## Areas" "$T/A/AGENTS.md"'
+B sync >/dev/null 2>&1; A sync >/dev/null 2>&1
+( cd "$T/A" && echo "Protocol marker one." >> engine/protocol.md && perl -pi -e 's/Paid work and side projects/Paid work, edited on A/' AGENTS.md )
+A save "protocol and areas on A" engine/protocol.md AGENTS.md -s claude-code >/dev/null 2>&1
+check "a protocol change reaches AGENTS.md" 'blk "$T/A/AGENTS.md" | grep -q "Protocol marker one."'
+( cd "$T/B" && perl -pi -e 's/Link to where things live instead\./Link to where things live instead, edited on B./' AGENTS.md )
+mkdir -p "$T/other-repo" && echo "# Another repo's own AGENTS.md" > "$T/other-repo/AGENTS.md"
+out=$(cd "$T/other-repo" && B save "scope on B" AGENTS.md -s codex 2>&1); echo "  $out"
+check "hq save finds HQ's AGENTS.md from a repo that has its own" '[[ "$out" == *"pushed to GitHub"* ]] && grep -q "^# Another repo" "$T/other-repo/AGENTS.md"'
+check "owner edits from both machines merged" 'grep -q "edited on A" "$T/B/AGENTS.md" && grep -q "edited on B" "$T/B/AGENTS.md"'
+check "the block came back once, from the new protocol" '[ "$(grep -c "^## Read on need, never routinely" "$T/B/AGENTS.md")" = 1 ] && blk "$T/B/AGENTS.md" | grep -q "Protocol marker one."'
+A sync >/dev/null 2>&1
+check "A and B agree on AGENTS.md" 'diff -q "$T/A/AGENTS.md" "$T/B/AGENTS.md" >/dev/null'
+( cd "$T/A" && perl -pi -e 's/^## Read on need, never routinely$/## Read on need (hand edit)/' AGENTS.md ); A build >/dev/null 2>&1
+check "a hand edit inside the block is overwritten by the next build" 'grep -q "^## Read on need, never routinely$" "$T/A/AGENTS.md" && [ -z "$(git -C "$T/A" status --porcelain AGENTS.md)" ]'
 
 echo "== install.sh in a fresh home"
 H="$T/ihome"; mkdir -p "$H/.codex" "$H/.claude"

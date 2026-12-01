@@ -7,7 +7,7 @@ Thanks for helping. HQ stays small on purpose: one Python file with no dependenc
 - Bugs in `bin/hq`, `install.sh`, the merge driver or the generated views.
 - Detecting another coding agent or tool (`SURFACES` in `bin/hq`, `system/surfaces.md`, `install.sh`).
 - Linux support and anything that makes the first ten minutes in the README smoother.
-- Docs in `system/` and the `hq` skill.
+- Docs in `system/`, the `hq` skill, and the shared agent protocol in `engine/protocol.md` (`hq build` copies it into `AGENTS.md`; never edit the generated block there).
 
 ## Out of scope
 

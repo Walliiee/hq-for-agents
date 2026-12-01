@@ -9,4 +9,5 @@ index.md merge=hq
 machines/README.md merge=hq
 areas/**/*.md merge=hq
 learnings/*.md merge=hq
+AGENTS.md merge=hq
 *.md text eol=lf
