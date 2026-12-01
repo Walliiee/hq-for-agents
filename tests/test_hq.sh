@@ -295,7 +295,11 @@ E="$T/engine-src"; mkdir -p "$E"
 ( cd "$E" && perl -pi -e 's/^VERSION = ".*"$/VERSION = "9.9.9"/' bin/hq && echo "Protocol marker two." >> engine/protocol.md \
   && printf '#!/bin/bash\necho "candidate tests ran"\n' > tests/test_hq.sh \
   && git init -q -b main && git config user.email t@e.x && git config user.name t && git add -A && git commit -qm v9.9.9 && git tag v9.9.9 \
-  && git checkout -qb broken && printf '#!/bin/bash\necho "candidate tests broke"; exit 1\n' > tests/test_hq.sh && git commit -qam broken && git checkout -q main )
+  && git checkout -qb broken && printf '#!/bin/bash\necho "candidate tests broke"; exit 1\n' > tests/test_hq.sh && git commit -qam broken \
+  && git checkout -qb claims-owner main && echo "areas/" >> .hq/engine-files && git commit -qam claims-owner \
+  && git checkout -qb claims-snippet main && echo "system/snippet.md" >> .hq/engine-files && git commit -qam claims-snippet \
+  && git checkout -qb ships-link main && ln -s /etc/hosts engine/hosts && git add engine/hosts && git commit -qm ships-link \
+  && git checkout -q main )
 export GIT_ALLOW_PROTOCOL=file  # the upgrade must only ever reach the fake source, never the network
 A sync >/dev/null 2>&1
 ( cd "$T/A" && E="$E" perl -0pi -e 's/\{\n/{\n  "engine": {"source": "$ENV{E}"},\n/' .hq/config.json )
@@ -307,6 +311,21 @@ out=$(A upgrade -s claude-code 2>&1); check "uncommitted edits to an engine file
 git -C "$T/A" checkout -q -- install.sh
 out=$(A upgrade --ref broken -s claude-code 2>&1); echo "$out" | tail -2 | sed 's/^/    /'
 check "failing candidate tests change nothing" '[[ "$out" == *"tests failed"* ]] && [ -z "$(git -C "$T/A" status --porcelain)" ] && [ "$(git -C "$T/A" rev-parse HEAD)" = "$head0" ] && ! grep -q 9.9.9 "$T/A/bin/hq"'
+cat > "$T/builtin.py" <<'PY'
+import sys
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+spec = spec_from_loader("hq", SourceFileLoader("hq", sys.argv[1] + "/bin/hq")); hq = module_from_spec(spec); spec.loader.exec_module(hq)
+listed = [l.strip() for l in open(sys.argv[1] + "/.hq/engine-files") if l.strip() and not l.startswith("#")]
+sys.exit(0 if list(hq.BUILTIN_ENGINE_PATHS) == listed else 1)
+PY
+check "the built-in engine paths match .hq/engine-files" '"$PY" "$T/builtin.py" "$SRC"'
+out=$(A upgrade --ref claims-owner -s claude-code 2>&1); check "a release claiming owner data is refused" '[[ "$out" == *"areas/, which belongs to the owner"* ]] && [ -z "$(git -C "$T/A" status --porcelain)" ]'
+out=$(A upgrade --ref claims-snippet -s claude-code 2>&1); check "a release claiming an existing owner file is refused" '[[ "$out" == *"claims system/snippet.md"* ]] && [ -z "$(git -C "$T/A" status --porcelain)" ]'
+out=$(A upgrade --ref ships-link -s claude-code 2>&1); check "a release shipping a symbolic link is refused" '[[ "$out" == *"symbolic links"* ]] && [ -z "$(git -C "$T/A" status --porcelain)" ] && [ ! -e "$T/A/engine/hosts" ]'
+mkdir -p "$T/outside" && ln -s "$T/outside" "$T/A/skills" && git -C "$T/A" add skills && git -C "$T/A" commit -qm "a symlink in the HQ"
+out=$(A upgrade -s claude-code 2>&1); check "an upgrade never writes through a symbolic link in the HQ" '[[ "$out" == *"symbolic links"* ]] && [ -z "$(ls -A "$T/outside")" ]'
+git -C "$T/A" reset -q --hard HEAD~1
 out=$(A upgrade --dry-run -s claude-code 2>&1)
 check "--dry-run lists the changes and changes nothing" '[[ "$out" == *"-> 9.9.9"* && "$out" == *"bin/hq"* && "$out" == *"engine/protocol.md"* && "$out" == *"dry run"* ]] && [ -z "$(git -C "$T/A" status --porcelain)" ]'
 ( cd "$T/A" && perl -pi -e 's/Note one, edited on B\./Note one, edited on B, unsaved on A./' areas/work/app.md )

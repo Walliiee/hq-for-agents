@@ -60,6 +60,14 @@ BUILTIN_SURFACES = tuple(SURFACES)  # before .hq/config.json adds the owner's ow
 PROTOCOL_SOURCE = "engine/protocol.md"  # the shared protocol; `hq build` copies it into AGENTS.md
 ENGINE_FILES = ".hq/engine-files"  # the paths the engine owns; `hq upgrade` replaces exactly these
 DEFAULT_ENGINE_SOURCE = "https://github.com/Walliiee/hq-for-agents.git"  # override: "engine": {"source": ...}
+# What this engine owns (kept equal to .hq/engine-files; a test checks). An upgrade may replace these even in an HQ
+# that has no .hq/engine-files yet; any other path a new release claims must not exist yet.
+BUILTIN_ENGINE_PATHS = ("bin/hq", "install.sh", "engine/", "tests/", "skills/hq/", ".claude-plugin/",
+                        ".github/workflows/test.yml", ".gitattributes", "system/compile.md", "system/connect.md",
+                        "system/how-hq-works.md", "system/lint.md", "system/mailbox.md", "system/surfaces.md")
+# The owner's data: no engine release may ever claim these, or anything inside or around them.
+OWNER_PATHS = ("areas", "updates", "learnings", "mailbox", "machines", "sources", ".hq", "AGENTS.md",
+               "now.md", "index.md", "log.md")
 PROGRESS_GAP_HOURS = 8  # one agent's progress updates on one project come at least this far apart
 DEFAULT_SNAPSHOT_SKIP = "*brain*,*private*"  # private repos never show in snapshots; set your own in .hq/config.json
 GENERATED = "<!-- hq:generated -->"
@@ -2102,8 +2110,37 @@ def engine_paths(root):
         parts = Path(bare).parts
         if not bare or os.path.isabs(bare) or ".." in parts or parts[0] in (".git", ".") or bare == ENGINE_FILES:
             die(f"{ENGINE_FILES} lists a path hq will not touch: {p}")
+        for o in OWNER_PATHS:
+            if bare == o or bare.startswith(o + "/") or o.startswith(bare + "/"):
+                die(f"{ENGINE_FILES} lists {p}, which belongs to the owner; hq will not let the engine replace it")
         out.append(p)
     return out
+
+
+def symlink_in(root, rel):
+    """The first symbolic link on the way from root to root/rel (rel itself included), or None."""
+    cur = Path(root)
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return cur
+    return None
+
+
+def unsafe_links(cand, root, paths):
+    """Symbolic links an upgrade could write through (in this HQ) or copy (from the new release)."""
+    bad = []
+    for p in paths + [ENGINE_FILES]:
+        bare = p.rstrip("/")
+        for base in (root, cand):
+            hit = symlink_in(base, bare)
+            if hit:
+                bad.append(str(hit))
+        src = cand / bare
+        if src.is_dir() and not src.is_symlink():
+            for d, dirs, files in os.walk(src, followlinks=False):
+                bad += [os.path.join(d, n) for n in dirs + files if os.path.islink(os.path.join(d, n))]
+    return bad
 
 
 def latest_release(source):
@@ -2158,6 +2195,13 @@ def cmd_upgrade(ctx, a):
             die(f"{source} at {ref or 'its default branch'} is not an HQ engine (no bin/hq VERSION or {ENGINE_FILES})")
         new_version = m.group(1)
         new_paths = engine_paths(cand)
+        known = {p.rstrip("/") for p in live_paths} | {p.rstrip("/") for p in BUILTIN_ENGINE_PATHS}
+        claimed = [p for p in new_paths if p.rstrip("/") not in known and (ctx.root / p.rstrip("/")).exists()]
+        if claimed:
+            die(f"the new engine claims {', '.join(claimed)}, which this HQ already has as its own files; nothing was changed")
+        links = unsafe_links(cand, ctx.root, new_paths)
+        if links:
+            die("an upgrade will not write through or copy symbolic links: " + ", ".join(links) + "; nothing was changed")
         changes = engine_changes(cand, ctx.root, new_paths)
         label = f"{VERSION} -> {new_version} ({ref or 'default branch'} from {source})"
         if not changes:
@@ -2197,6 +2241,9 @@ def cmd_upgrade(ctx, a):
                 if pulled.startswith(("conflict:", "error:")):
                     die(f"cannot bring this HQ up to date first ({pulled}); nothing was changed. Run hq sync.")
                 touched = [p.rstrip("/") for p in new_paths] + [ENGINE_FILES]
+                links = unsafe_links(cand, ctx.root, new_paths)
+                if links:
+                    die("an upgrade will not write through symbolic links: " + ", ".join(links) + "; nothing was changed")
                 try:
                     for p in new_paths + [ENGINE_FILES]:
                         bare = p.rstrip("/")
@@ -2205,10 +2252,10 @@ def cmd_upgrade(ctx, a):
                             if dst.is_dir():
                                 shutil.rmtree(dst)
                             if src.is_dir():
-                                shutil.copytree(src, dst)
+                                shutil.copytree(src, dst, symlinks=True)
                         elif src.is_file():
                             dst.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(src, dst)
+                            shutil.copy2(src, dst, follow_symlinks=False)
                         elif dst.is_file():
                             dst.unlink()  # the new engine no longer ships it
                     commit(ctx, touched, f"hq: upgrade engine to {new_version} ({ctx.agent})")
