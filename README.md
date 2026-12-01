@@ -119,9 +119,10 @@ Agents without a shell (chat apps) end their reply with an `hq` block that any a
 
 ```sh
 bash tests/test_hq.sh
+bash tests/test_golden.sh
 ```
 
-Two simulated machines share one bare remote: concurrent writes, merges, handoffs, messages, identity, config precedence and `install.sh` in a throwaway home folder. CI runs it on macOS with Python 3.9 (the system `python3` on a Mac) and 3.13, and on Ubuntu with 3.10 and 3.13.
+`test_hq.sh`: two simulated machines share one bare remote: concurrent writes, merges, handoffs, messages, identity, config precedence and `install.sh` in a throwaway home folder. `test_golden.sh` pins what must not change by accident: who each configuration writes as (agent ids and inbox addresses), the views a fixture HQ renders, byte for byte in any time zone, and the build time for 5,000 updates. After an intended change to that output, `HQ_GOLDEN_UPDATE=1 bash tests/test_golden.sh` refreshes the goldens; review the diff before committing. CI runs both it on macOS with Python 3.9 (the system `python3` on a Mac) and 3.13, and on Ubuntu with 3.10 and 3.13.
 
 ## Contributing
 
