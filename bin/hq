@@ -2130,6 +2130,18 @@ def cmd_init(ctx, a):
     done = []
 
     def mutate():
+        agents = ctx.root / "AGENTS.md"
+        writes = ["log.md"]  # the files init is about to change: none may hold unsaved edits, or they would ride along
+        if not (cfg.get("engine") or {}).get("source"):
+            writes.append(ctx.rel(cfg_path))
+        if not agents.is_file() or replace_block(read(agents), "protocol", "") is None:
+            writes.append("AGENTS.md")
+        if not any((ctx.root / "areas").glob("*/README.md")):
+            writes.append("areas/personal/README.md")
+        dirty = changed_paths(ctx, writes)
+        if dirty:
+            die("hq init would commit your unsaved edits to " + ", ".join(dirty) + ". Save them first "
+                f"(hq save \"<what changed>\" {' '.join(dirty)}) or discard them, then run hq init again.")
         paths = []
         engine = dict(cfg.get("engine") or {})
         if not engine.get("source"):
@@ -2139,7 +2151,6 @@ def cmd_init(ctx, a):
             cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             paths.append(ctx.rel(cfg_path))
             done.append(f"hq upgrade takes new releases from {DEFAULT_ENGINE_SOURCE} (engine.source in .hq/config.json)")
-        agents = ctx.root / "AGENTS.md"
         if not agents.is_file():
             agents.write_text(f"{AGENTS_TITLE}\n\n<!-- hq:protocol -->\n<!-- /hq:protocol -->\n\n{DEFAULT_AGENTS_OWNER}",
                               encoding="utf-8")

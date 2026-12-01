@@ -230,6 +230,15 @@ fresh "$T/G"; rm -rf "$T/G/areas" "$T/G/AGENTS.md"; git -C "$T/G" add -A; git -C
 out=$(HQ_DIR="$T/G" HQ_MACHINE=fresh "$PY" "$T/G/bin/hq" init -s human 2>&1)
 check "a missing AGENTS.md and area are created" '[[ "$out" == *"committed locally"* ]] && grep -q "^## Read on need, never routinely" "$T/G/AGENTS.md" && grep -q "^## Areas" "$T/G/AGENTS.md" && [ -f "$T/G/areas/personal/README.md" ] && grep -q "Personal" "$T/G/index.md"'
 fresh "$T/H"; ( cd "$T/H" && perl -0pi -e 's/<!-- hq:protocol -->.*<!-- \/hq:protocol -->\n\n//s; s/^## Areas/Custom owner line.\n\n## Areas/m' AGENTS.md && git commit -qam "no block" )
+headH=$(git -C "$T/H" rev-parse HEAD)
+echo "Unsaved line." >> "$T/H/AGENTS.md"
+out=$(HQ_DIR="$T/H" HQ_MACHINE=fresh "$PY" "$T/H/bin/hq" init -s human 2>&1)
+check "hq init refuses to commit unsaved edits to AGENTS.md" '[[ "$out" == *"unsaved edits to AGENTS.md"* ]] && [ "$(git -C "$T/H" rev-parse HEAD)" = "$headH" ] && tail -1 "$T/H/AGENTS.md" | grep -q "Unsaved line."'
+git -C "$T/H" checkout -q -- AGENTS.md
+perl -pi -e 's/"surfaces": \{\}/"surfaces": {"my-tool": "Mine"}/' "$T/H/.hq/config.json"
+out=$(HQ_DIR="$T/H" HQ_MACHINE=fresh "$PY" "$T/H/bin/hq" init -s human 2>&1)
+check "hq init refuses to commit unsaved edits to .hq/config.json" '[[ "$out" == *"unsaved edits to .hq/config.json"* ]] && [ "$(git -C "$T/H" rev-parse HEAD)" = "$headH" ] && grep -q "my-tool" "$T/H/.hq/config.json"'
+git -C "$T/H" checkout -q -- .hq/config.json
 out=$(HQ_DIR="$T/H" HQ_MACHINE=fresh "$PY" "$T/H/bin/hq" init -s human 2>&1)
 check "a missing protocol block is added after the title, owner text kept" 'sed -n 3p "$T/H/AGENTS.md" | grep -q "<!-- hq:protocol -->" && grep -q "^## Read on need, never routinely" "$T/H/AGENTS.md" && grep -q "^Custom owner line.$" "$T/H/AGENTS.md" && [ "$(grep -c "^## Areas" "$T/H/AGENTS.md")" = 1 ]'
 unset GIT_ALLOW_PROTOCOL
