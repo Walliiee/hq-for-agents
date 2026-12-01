@@ -48,6 +48,13 @@ Git merges are set up in `.gitattributes`:
 
 A real conflict happens only when two machines edit the same hand-written lines of the same page. Then `hq` aborts the rebase, keeps the local commit, and says which file clashed. To resolve it, run `cd ~/hq && git pull --rebase origin main`, fix the file, `git add` it, `git rebase --continue`, then `hq sync`. If someone's uncommitted edits clash with incoming changes while `hq` pulls, those files are reset to match GitHub and the edits are kept in `git stash`. Conflict markers are never committed: `hq` refuses any file that contains them.
 
+## Versions across machines
+
+Machines pull at different times, so for a while some run an older `bin/hq` than others. Two rules keep the views consistent:
+
+- **Re-exec after pull.** When a pull brings a different `bin/hq`, `hq` finishes the command it was running (your update is committed), skips rebuilding the views with the code already in memory, and hands over to the new engine (`hq sync --no-snapshot`), which rebuilds and pushes.
+- **`engine.min`.** In `.hq/config.json`, `"engine": {"min": "X.Y.Z"}` makes an older engine refuse every write with "run `git -C <hq> pull` first". Reads keep working. `hq doctor` shows the engine version and the minimum.
+
 ## Offline and sandboxed agents
 
 If GitHub cannot be reached, `hq` still commits locally and says so. The next `hq` command that has network pushes everything that is waiting, and so does `hq sync`. If a sandbox stops `hq` writing to `~/hq` at all (Codex's default), approve running `hq` outside the sandbox and choose "always". `--print` prints the update without writing it, so it can be handed to another agent.

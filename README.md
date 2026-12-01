@@ -74,7 +74,7 @@ Already have the plugin and no HQ yet? Ask your agent to "set up HQ": the skill 
     { "contains": "@acme.com", "account": "work" },
     { "contains": "", "account": "personal" }
   ],
-  "engine": { "source": "https://github.com/<you>/hq-engine-fork.git" }
+  "engine": { "source": "https://github.com/<you>/hq-engine-fork.git", "min": "2.1.0" }
 }
 ```
 
@@ -83,6 +83,7 @@ Already have the plugin and no HQ yet? Ask your agent to "set up HQ": the skill 
 - `claude_accounts`: what to call each Claude Code config folder. `~/.claude-<x>` is already called `<x>`.
 - `claude_login_rules`: used by `install.sh` to name a folder from the account logged in to it. The first rule whose text appears in the login wins; `""` matches any login.
 - `engine.source`: where `hq upgrade` fetches new releases (default: this repo). Only set it if you run your own fork of the engine.
+- `engine.min`: the oldest engine allowed to write. A machine running an older `bin/hq` refuses to write (reads still work) until it pulls.
 
 `AGENTS.md` starts with the shared protocol, which `hq build` copies from `engine/protocol.md`; your own sections follow it. The files listed in `.hq/engine-files` belong to the engine; everything else is yours.
 
@@ -105,7 +106,7 @@ Settings resolve in this order: the environment, then the machine's `~/.config/h
 
 ## Upgrading
 
-`hq upgrade` takes the newest `vX.Y.Z` release of this repo (or `--ref <tag>`; the source is `engine.source` in `.hq/config.json` if you set one). It refuses while an engine file has uncommitted edits, fetches the release into a temporary folder, runs its tests there, and only then replaces the files listed in `.hq/engine-files`, commits just those, rebuilds the views with the new engine and pushes. Your areas, pages, updates and `AGENTS.md` sections are never touched. `--dry-run` shows what would change. Other machines get the new engine with their next sync.
+`hq upgrade` takes the newest `vX.Y.Z` release of this repo (or `--ref <tag>`; the source is `engine.source` in `.hq/config.json` if you set one). It refuses while an engine file has uncommitted edits, fetches the release into a temporary folder, runs its tests there, and only then replaces the files listed in `.hq/engine-files`, commits just those, rebuilds the views with the new engine and pushes. Your areas, pages, updates and `AGENTS.md` sections are never touched. `--dry-run` shows what would change. Other machines get the new engine with their next sync: when a pull brings a new `bin/hq`, `hq` hands the rest of the command to it, so views are never rebuilt by the old code. Set `engine.min` once every machine has upgraded.
 
 ## How it works
 

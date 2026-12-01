@@ -342,6 +342,25 @@ out=$(A upgrade -s claude-code 2>&1); check "a second upgrade finds nothing to d
 git -C "$T/A" checkout -q -- areas/work/app.md
 unset GIT_ALLOW_PROTOCOL
 
+echo "== versions across machines"
+export GIT_ALLOW_PROTOCOL=file
+A sync >/dev/null 2>&1; B sync >/dev/null 2>&1
+# B ships a newer engine with a plain git push; its now.md says which engine rendered it
+( cd "$T/B" && perl -pi -e 's/^VERSION = ".*"$/VERSION = "9.9.10"/; s/The meta view across every area/The meta view (engine 9.9.10) across every area/' bin/hq \
+  && git add bin/hq && git commit -qm "engine 9.9.10" && git push -q origin main )
+out=$(A log done work/app "Logged while a newer engine waits" -m x -s cursor 2>&1); echo "$out" | sed 's/^/    /'
+check "the old engine hands over to the newer one it pulled" '[[ "$out" == *"newer hq engine"* ]] && [ "$(A version)" = "hq 9.9.10" ]'
+check "the views were rebuilt by the new engine, not the old one" 'grep -q "The meta view (engine 9.9.10)" "$T/A/now.md" && [ -z "$(git -C "$T/A" status --porcelain)" ]'
+check "the update and the new views are pushed" 'git -C "$T/A" ls-tree -r --name-only origin/main updates | grep -q logged-while-a-newer-engine-waits && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ] && git -C "$T/A" show origin/main:now.md | grep -q "engine 9.9.10"'
+( cd "$T/A" && perl -pi -e 's/"engine": \{"source"/"engine": {"min": "99.0.0", "source"/' .hq/config.json )
+out=$(A log done work/app "Too old to write" -m x -s cursor 2>&1)
+check "an engine older than engine.min refuses to write" '[[ "$out" == *"needs engine >= 99.0.0; you run 9.9.10"* ]] && ! ls "$T/A/updates/"*/*/*too-old-to-write.md >/dev/null 2>&1'
+out=$(A context work/app --no-pull 2>&1); check "reads still work below engine.min" '[[ "$out" == *"The app"* ]]'
+out=$(A doctor 2>&1); check "doctor names the engine and engine.min" '[[ "$out" == *"FIX  engine 9.9.10 (this HQ needs >= 99.0.0)"* ]]'
+git -C "$T/A" checkout -q -- .hq/config.json
+out=$(A doctor 2>&1); check "doctor is fine with the engine once it is new enough" '[[ "$out" == *"ok   engine 9.9.10"* ]]'
+unset GIT_ALLOW_PROTOCOL
+
 echo
 echo "PASS $PASS  FAIL $FAIL   (sandbox: $T)"
 [ "$FAIL" -eq 0 ]
