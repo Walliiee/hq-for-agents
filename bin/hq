@@ -641,9 +641,12 @@ def push(ctx, timeout=45):
             return "pushed"
         out = (r.stdout or "") + (r.stderr or "")
         if re.search(r"rejected|fetch first|non-fast-forward", out):
+            before = engine_bytes(ctx)
             p = pull(ctx)
             if p != "ok":
                 return p
+            if pulled_new_engine(ctx, before):
+                return "reexec"
             rebuild_commit(ctx)
             continue
         if r.returncode == 124 or NET_ERR.search(out):
@@ -664,6 +667,8 @@ def say_push(result):
         return "pushed to GitHub"
     if result == "local":
         return "saved locally"
+    if result == "reexec":
+        return "committed; the pull brought a newer hq engine, which now rebuilds the views and pushes"
     if result == "no-remote":
         return "committed locally (this clone has no GitHub remote)"
     if result == "offline":
@@ -1424,21 +1429,54 @@ def parse_block(text):
     return meta
 
 
+def engine_bytes(ctx):
+    try:
+        return (ctx.root / "bin" / "hq").read_bytes()
+    except OSError:
+        return None
+
+
+def pulled_new_engine(ctx, before):
+    """True when a pull just replaced bin/hq: the rest of this command must run on the new engine, so the
+    views are never rebuilt and pushed by the code already in memory (main() re-executes it)."""
+    if before is not None and engine_bytes(ctx) != before:
+        ctx.reexec = True
+        return True
+    return False
+
+
 def sync_remote(ctx, committed):
     """Rebase local commits onto GitHub, rebuild the views from the merged state, push."""
+    before = engine_bytes(ctx)
     pulled = pull(ctx)
     if pulled == "no-remote":
         return "no-remote" if committed else "nothing"
     if pulled == "offline" or pulled.startswith(("conflict:", "error:")):
         return pulled if (committed or unpushed_count(ctx)) or pulled.startswith("conflict:") else "nothing"
+    if pulled_new_engine(ctx, before):
+        return "reexec"
     rebuild_commit(ctx)
     if unpushed_count(ctx) == 0:
         return "nothing"
     return push(ctx)
 
 
+def engine_min(ctx):
+    engine = ctx.repo_config.get("engine")
+    return str(engine.get("min") or "").strip() if isinstance(engine, dict) else ""
+
+
+def engine_too_old(ctx):
+    """The engine.min this HQ asks for, when the running engine is older; else ""."""
+    want = engine_min(ctx)
+    return want if want and version_key(want) and version_key(VERSION) and version_key(VERSION) < version_key(want) else ""
+
+
 def transact(ctx, mutate, message, do_snapshot=True, do_push=True, do_commit=True):
     """Lock, pull, change, snapshot, rebuild views, commit only our paths, push. Returns the push result."""
+    want = engine_too_old(ctx)
+    if want:  # reads keep working; writes from an old engine would publish views the new one disagrees with
+        die(f"this HQ needs engine >= {want}; you run {VERSION}. Run `git -C {ctx.root} pull` first.")
     try:
         ensure_repo(ctx, write=False)
         with Lock(ctx):
@@ -2008,6 +2046,9 @@ def cmd_doctor(ctx, a):
         print(f"{'ok ' if good else 'FIX'}  {text}" + (f"\n     -> {fix}" if fix and not good else ""))
 
     line(sys.version_info >= (3, 9), f"python {sys.version.split()[0]}", "install Python 3.9+")
+    want = engine_min(ctx)
+    line(not engine_too_old(ctx), f"engine {VERSION}" + (f" (this HQ needs >= {want})" if want else ""),
+         f"git -C {ctx.root} pull: this machine runs an engine older than engine.min in .hq/config.json")
     line(shutil.which("git") is not None, "git on PATH", "install git (xcode-select --install)")
     line((ctx.root / ".git").exists(), f"HQ clone at {ctx.root}", "clone your HQ repo to ~/hq (README.md)")
     if not (ctx.root / ".git").exists():
@@ -2423,6 +2464,12 @@ def main(argv=None):
                 "build": cmd_build, "pending": cmd_pending, "compiled": cmd_compiled, "find": cmd_find,
                 "lint": cmd_lint, "whoami": cmd_whoami, "upgrade": cmd_upgrade, "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
     handlers[a.cmd](ctx, a)
+    if getattr(ctx, "reexec", False):  # a pull replaced bin/hq: let the new engine rebuild the views and push
+        os.environ["HQ_DIR"] = str(ctx.root)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        new_hq = str(ctx.root / "bin" / "hq")
+        os.execv(sys.executable, [sys.executable, new_hq, "sync", "--no-snapshot", "-s", ctx.surface or "hq-sync"])
 
 
 if __name__ == "__main__":
