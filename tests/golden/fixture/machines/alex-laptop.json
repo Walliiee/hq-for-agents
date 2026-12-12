@@ -1,0 +1,34 @@
+{
+  "who": "alex",
+  "machine": "laptop",
+  "state_changed": "2026-11-07T19:05:00+01:00",
+  "repos": [
+    {
+      "name": "site",
+      "path": "~/code/site",
+      "remote": "acme/site",
+      "branch": "feature/rss",
+      "ahead": 0,
+      "not_pushed": [
+        {
+          "branch": "feature/rss",
+          "commits": 2
+        }
+      ],
+      "uncommitted": 3,
+      "untracked": 1,
+      "last_commit": "Add feed skeleton"
+    },
+    {
+      "name": "billing",
+      "path": "~/code/billing",
+      "remote": "acme/billing",
+      "branch": "main",
+      "ahead": 1,
+      "not_pushed": [],
+      "uncommitted": 0,
+      "untracked": 0,
+      "last_commit": "Invoice table"
+    }
+  ]
+}

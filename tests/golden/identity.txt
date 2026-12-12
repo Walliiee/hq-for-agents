@@ -1,0 +1,155 @@
+## Claude Code in ~/.claude, no account named: the claude-code fallback
+agent    alex-claude-code@laptop  (tool guessed from the environment)
+who      alex
+machine  laptop
+surface  claude-code (Claude Code, account not recorded)
+hq dir   <T>/hq-plain
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-claude-code, alex-claude-code@laptop, all
+
+## Claude Code without CLAUDE_CONFIG_DIR means ~/.claude
+agent    alex-claude-code@laptop  (tool guessed from the environment)
+who      alex
+machine  laptop
+surface  claude-code (Claude Code, account not recorded)
+hq dir   <T>/hq-plain
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-claude-code, alex-claude-code@laptop, all
+
+## Claude Code in ~/.claude-work
+agent    alex-claude-work@laptop  (tool guessed from the environment)
+who      alex
+machine  laptop
+surface  claude-work (Claude Code, work account)
+hq dir   <T>/hq-plain
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-claude-work, alex-claude-work@laptop, all
+
+## Claude Code in a folder named in .hq/config.json
+agent    alex-claude-team@laptop  (tool guessed from the environment)
+who      alex
+machine  laptop
+surface  claude-team (Claude Code, team account)
+claude   ~/.claude = claude-team
+hq dir   <T>/hq-team
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-claude-team, alex-claude-team@laptop, all
+
+## HQ_CLAUDE_ACCOUNTS wins over .hq/config.json
+agent    alex-claude-acme@laptop  (tool guessed from the environment)
+who      alex
+machine  laptop
+surface  claude-acme (Claude Code, acme account)
+claude   ~/.claude = claude-acme
+hq dir   <T>/hq-team
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-claude-acme, alex-claude-acme@laptop, all
+
+## the machine file names the person, the machine and the account
+agent    sam-claude-home@desktop  (tool guessed from the environment)
+who      sam
+machine  desktop
+surface  claude-home (Claude Code, home account)
+claude   ~/.claude = claude-home
+hq dir   <T>/hq-plain
+config   <T>/machine.env
+repos    <T>/home/.config/hq/repos
+inbox    all, sam, sam-claude-home, sam-claude-home@desktop
+
+## the environment wins over the machine file
+agent    alex-claude-home@desktop  (tool guessed from the environment)
+who      alex
+machine  desktop
+surface  claude-home (Claude Code, home account)
+claude   ~/.claude = claude-home
+hq dir   <T>/hq-plain
+config   <T>/machine.env
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-claude-home, alex-claude-home@desktop, all
+
+## -s codex outside Claude Code
+agent    alex-codex@laptop
+who      alex
+machine  laptop
+surface  codex (Codex)
+hq dir   <T>/hq-plain
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-codex, alex-codex@laptop, all
+
+## Codex recognised from its environment
+agent    alex-codex@laptop  (tool guessed from the environment)
+who      alex
+machine  laptop
+surface  codex (Codex)
+hq dir   <T>/hq-plain
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-codex, alex-codex@laptop, all
+
+## Cursor recognised from its environment
+agent    alex-cursor@laptop  (tool guessed from the environment)
+who      alex
+machine  laptop
+surface  cursor (Cursor)
+hq dir   <T>/hq-plain
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-cursor, alex-cursor@laptop, all
+
+## -s wins over the environment
+agent    alex-hermes@laptop
+who      alex
+machine  laptop
+surface  hermes (Hermes)
+hq dir   <T>/hq-plain
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-hermes, alex-hermes@laptop, all
+
+## a tool added in .hq/config.json
+agent    alex-my-bot@laptop
+who      alex
+machine  laptop
+surface  my-bot (My own bot)
+claude   ~/.claude = claude-team
+hq dir   <T>/hq-team
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-my-bot, alex-my-bot@laptop, all
+
+## names are slugged
+agent    alex-smith-cursor@alex-s-macbook-pro
+who      alex-smith
+machine  alex-s-macbook-pro
+surface  cursor (Cursor)
+hq dir   <T>/hq-plain
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex-smith, alex-smith-cursor, alex-smith-cursor@alex-s-macbook-pro, all
+
+## no tool known
+agent    alex-unknown@laptop
+who      alex
+machine  laptop
+surface  - (unknown: pass -s <tool>)
+hq dir   <T>/hq-plain
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, all
+
+## an unknown tool
+agent    alex-notatool@laptop
+who      alex
+machine  laptop
+surface  notatool (unknown tool 'notatool'. Pass -s with one of: codex, cursor, antigravity, gemini-cli, grok-bot, hermes, openclaw, claude-app, chatgpt, grok-app, gemini-app, human, hq-sync.)
+hq dir   <T>/hq-plain
+config   /dev/null
+repos    <T>/home/.config/hq/repos
+inbox    alex, alex-notatool, alex-notatool@laptop, all
+
