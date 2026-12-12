@@ -109,8 +109,16 @@ for i in range(5000):
                 f"who: alex\nsurface: {tools[i % 5]}\nmachine: laptop\ndate: \"{d}\"\n---\n\nBody of update {i}.\n")
 PY
 TIMEFORMAT=%R
-secs=$( { time hqc HQ_CONFIG=/dev/null HQ_DIR="$T/big" "$PY" "$SRC/bin/hq" build >"$T/big.out" 2>&1; } 2>&1 )
-echo "    hq build on 5,000 updates: ${secs}s (limit ${BUILD_LIMIT_SECONDS}s)"
+# Three builds, judged by the fastest: every build reads and renders everything again, so a slip in the code
+# slows all three, while a busy CI runner slows one (a macOS runner once took 3.1 s where 0.3 to 0.8 s is usual).
+secs=""; all=""
+for run in 1 2 3; do
+  one=$( { time hqc HQ_CONFIG=/dev/null HQ_DIR="$T/big" "$PY" "$SRC/bin/hq" build >"$T/big.out.$run" 2>&1; } 2>&1 )
+  all="$all ${one}s"
+  secs=$("$PY" -c "import sys; print(min(float(x) for x in sys.argv[1:] if x))" "$secs" "$one")
+done
+cp "$T/big.out.1" "$T/big.out"
+echo "    hq build on 5,000 updates:$all, fastest ${secs}s (limit ${BUILD_LIMIT_SECONDS}s)"
 check "the build wrote every view" 'grep -q "^rebuilt: .*now.md" "$T/big.out" && [ "$(ls "$T/big/updates/2026/"*/*.md | wc -l | tr -d " ")" = 5000 ]'
 check "hq build on 5,000 updates stays under ${BUILD_LIMIT_SECONDS}s" '"$PY" -c "import sys; sys.exit(0 if float(sys.argv[1]) < float(sys.argv[2]) else 1)" "$secs" "$BUILD_LIMIT_SECONDS"'
 

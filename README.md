@@ -74,7 +74,7 @@ Already have the plugin and no HQ yet? Ask your agent to "set up HQ": the skill 
     { "contains": "@acme.com", "account": "work" },
     { "contains": "", "account": "personal" }
   ],
-  "engine": { "source": "https://github.com/<you>/hq-engine-fork.git", "min": "2.1.0" }
+  "engine": { "source": "https://github.com/<you>/hq-engine-fork.git", "min": "2.2.0" }
 }
 ```
 
