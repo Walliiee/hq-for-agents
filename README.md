@@ -118,6 +118,10 @@ HQ follows Andrej Karpathy's [LLM-wiki pattern](https://gist.github.com/karpathy
 
 Agents without a shell (chat apps) end their reply with an `hq` block that any agent with a shell logs with `hq log --from-block`. Connecting each kind of agent: [system/connect.md](system/connect.md).
 
+## Best with a brain
+
+HQ is the status board: where things stand and who did what. It is at its best next to a knowledge brain such as [GBrain](https://github.com/garrytan/gbrain), which holds what you know: people, companies, meetings, decisions and their reasons. Both are plain markdown files. Agents log progress to HQ and link to the brain for background, the brain can index HQ's updates and learnings, and a compile pass promotes lasting decisions and learnings into it. What goes where and how to connect the two: [system/gbrain.md](system/gbrain.md).
+
 ## Tests
 
 ```sh

@@ -10,6 +10,7 @@ skills/hq/
 .gitattributes
 system/compile.md
 system/connect.md
+system/gbrain.md
 system/how-hq-works.md
 system/lint.md
 system/mailbox.md

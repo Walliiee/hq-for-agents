@@ -95,6 +95,10 @@ If `hq` is missing and the user wants HQ:
 
 Connecting each tool is described in `~/hq/system/connect.md`.
 
+## With a knowledge brain (GBrain)
+
+If the user also runs a brain such as GBrain, HQ keeps status and the brain keeps knowledge: progress, blockers, handoffs and messages go to HQ; people, companies, meetings, reference material and anything restricted go to the brain. Log a decision in HQ in one line and link the brain page that holds its reasons (`-l`). Never paste brain content into HQ. The split is in `~/hq/system/gbrain.md`; the user's own version of it is in `~/hq/AGENTS.md`.
+
 ## Upkeep, only when asked
 
 "Compile HQ" means following `~/hq/system/compile.md`. "Lint HQ" means `~/hq/system/lint.md`. "Upgrade HQ" means `hq upgrade --dry-run`, showing the owner what would change, then `hq upgrade` once they agree: it replaces only the engine's own files, and only after the new release's tests pass.
