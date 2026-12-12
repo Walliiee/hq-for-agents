@@ -64,7 +64,8 @@ DEFAULT_ENGINE_SOURCE = "https://github.com/Walliiee/hq-for-agents.git"  # overr
 # that has no .hq/engine-files yet; any other path a new release claims must not exist yet.
 BUILTIN_ENGINE_PATHS = ("bin/hq", "install.sh", "engine/", "tests/", "skills/hq/", ".claude-plugin/",
                         ".github/workflows/test.yml", ".gitattributes", "system/compile.md", "system/connect.md",
-                        "system/how-hq-works.md", "system/lint.md", "system/mailbox.md", "system/surfaces.md")
+                        "system/gbrain.md", "system/how-hq-works.md", "system/lint.md", "system/mailbox.md",
+                        "system/surfaces.md")
 # The owner's data: no engine release may ever claim these, or anything inside or around them.
 OWNER_PATHS = ("areas", "updates", "learnings", "mailbox", "machines", "sources", ".hq", "AGENTS.md",
                "now.md", "index.md", "log.md")

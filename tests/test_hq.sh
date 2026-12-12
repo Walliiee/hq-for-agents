@@ -419,7 +419,7 @@ check "--dry-run lists the changes and changes nothing" '[[ "$out" == *"-> 9.9.9
 out=$(A upgrade -s claude-code 2>&1); echo "$out" | tail -3 | sed 's/^/    /'
 check "the upgrade lands the newest release" '[ "$(A version)" = "hq 9.9.9" ] && [[ "$out" == *"tests passed"* ]]'
 up=$(git -C "$T/A" log --format=%H --grep "upgrade engine to 9.9.9" -1)
-check "the upgrade commit touches only engine-owned paths" '[ -n "$up" ] && ! git -C "$T/A" show --name-only --format= "$up" | grep -vqE "^(bin/hq|install.sh|engine/|tests/|skills/hq/|\.claude-plugin/|\.github/workflows/test.yml|\.gitattributes|system/(compile|connect|how-hq-works|lint|mailbox|surfaces)\.md|\.hq/engine-files)"'
+check "the upgrade commit touches only engine-owned paths" '[ -n "$up" ] && ! git -C "$T/A" show --name-only --format= "$up" | grep -vqE "^(bin/hq|install.sh|engine/|tests/|skills/hq/|\.claude-plugin/|\.github/workflows/test.yml|\.gitattributes|system/(compile|connect|gbrain|how-hq-works|lint|mailbox|surfaces)\.md|\.hq/engine-files)"'
 check "owner text is untouched" 'grep -q "edited on A" "$T/A/AGENTS.md" && grep -q "Intro line." "$T/A/areas/work/README.md"'
 check "unsaved edits elsewhere stay unsaved" 'grep -q "unsaved on A" "$T/A/areas/work/app.md" && git -C "$T/A" status --porcelain | grep -q "areas/work/app.md"'
 check "the new engine rebuilt AGENTS.md and pushed" 'blk "$T/A/AGENTS.md" | grep -q "Protocol marker two." && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'
