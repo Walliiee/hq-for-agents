@@ -308,8 +308,19 @@ def load_env_file():
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            vals[k.strip()] = os.path.expanduser(v.strip().strip('"').strip("'"))
+            vals[k.strip()] = os.path.expanduser(env_file_read(v))
     return cfg, vals
+
+
+def env_file_read(v):
+    """The value of one machine-file line. "..." may escape a double quote or a backslash with a backslash (how
+    `hq config set` writes a value that holds both kinds of quotes); '...' is taken as it stands."""
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        return re.sub(r'\\(["\\])', r"\1", v[1:-1])
+    if len(v) >= 2 and v[0] == v[-1] == "'":
+        return v[1:-1]
+    return v.strip('"').strip("'")
 
 
 def default_machine():
@@ -2006,11 +2017,11 @@ def env_file_value(v):
         die("a setting is a single line")
     if v == "" or re.fullmatch(r"[A-Za-z0-9._/@+:,*-]+", v):
         return v
-    if '"' not in v:
+    if '"' not in v and "\\" not in v:
         return f'"{v}"'
     if "'" not in v:
         return f"'{v}'"
-    die("a value cannot contain both kinds of quotes")
+    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'  # both kinds of quotes: env_file_read undoes this
 
 
 def write_machine_setting(ctx, key, value):

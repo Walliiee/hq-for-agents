@@ -245,6 +245,11 @@ out=$(HQ_CONFIG="$T/cfg-set" A config 2>&1)
 check "config set appends a missing key, quoted when needed" 'tail -1 "$T/cfg-set" | grep -qx "HQ_SCAN_ROOTS=\"/srv/code:/srv/work dir\"" && cfgline "$out" HQ_SCAN_ROOTS "/srv/code:/srv/work dir" "machine file"'
 HQ_CONFIG="$T/cfg-set" A config unset HQ_SCAN_ROOTS >/dev/null 2>&1
 check "config unset removes just that key" 'cmp -s "$T/cfg-set" "$T/cfg-want"'
+qv="Jo \"JJ\" O'Brien \\ co"
+HQ_CONFIG="$T/cfg-set" A config set HQ_SCAN_ROOTS "$qv" >/dev/null 2>&1
+out=$(HQ_CONFIG="$T/cfg-set" A config 2>&1)
+check "a value with both kinds of quotes and a backslash reads back as it was set" 'printf "%s\n" "$out" | grep -Fq "HQ_SCAN_ROOTS       $qv  (machine file)"'
+HQ_CONFIG="$T/cfg-set" A config unset HQ_SCAN_ROOTS >/dev/null 2>&1
 out=$(HQ_CONFIG="$T/cfg-set" A config set PATH /tmp 2>&1); check "an unknown key is refused" '[[ "$out" == *"unknown setting"* ]] && cmp -s "$T/cfg-set" "$T/cfg-want"'
 check "config set creates the file and its folder" 'HQ_CONFIG="$T/new/dir/env" A config set HQ_WHO zed >/dev/null 2>&1 && grep -qx "HQ_WHO=zed" "$T/new/dir/env"'
 out=$(A config set HQ_WHO x 2>&1); check "config set never writes to a machine file that is not a file" '[[ "$out" == *"not a file"* ]]'
@@ -282,6 +287,12 @@ check "install.sh links hq" '[ -L "$H/.local/bin/hq" ]'
 echo "HQ_SNAPSHOT_SKIP=mine/*" >> "$H/.config/hq/env"
 inst --no-tools
 check "a rerun keeps lines it does not manage" 'grep -q "^HQ_SNAPSHOT_SKIP=mine/\*$" "$H/.config/hq/env" && [ "$(grep -c "^HQ_WHO=" "$H/.config/hq/env")" = 1 ]'
+qname="John \"Johnny\" O'Brien"
+HQ_CONFIG="$H/.config/hq/env" A config set HQ_GIT_NAME "$qname" >/dev/null 2>&1
+HQ_CONFIG="$H/.config/hq/env" A config set HQ_GIT_EMAIL j@example.invalid >/dev/null 2>&1
+cp "$H/.config/hq/env" "$T/env-quotes"
+inst --no-tools; rc=$?
+check "a git name with both kinds of quotes survives install.sh" '[ "$rc" = 0 ] && cmp -s "$H/.config/hq/env" "$T/env-quotes"'
 inst --uninstall
 check "--uninstall removes the HQ section and the link" '! grep -q "hq:begin" "$H/.codex/AGENTS.md" 2>/dev/null && [ ! -e "$H/.local/bin/hq" ]'
 

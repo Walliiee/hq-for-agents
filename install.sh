@@ -203,7 +203,18 @@ command -v python3 >/dev/null || { echo "install.sh: python3 is missing (xcode-s
 [ -d "$HQ_DIR/.git" ] || { echo "install.sh: $HQ_DIR is not a git clone of HQ" >&2; exit 1; }
 
 # --- identity ----------------------------------------------------------------------------
-existing() { [ -f "$CFG" ] && sed -n "s/^$1=//p" "$CFG" | tail -1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//" || true; }
+# What the machine file says for one key, read the way bin/hq reads it (env_file_read): "..." may escape a
+# double quote or a backslash, '...' is taken as it stands.
+existing() {
+  local v
+  [ -f "$CFG" ] || return 0
+  v="$(sed -n "s/^$1=//p" "$CFG" | tail -1)"
+  case "$v" in
+    \"*\") v="${v#\"}"; v="${v%\"}"; printf '%s\n' "$v" | sed 's/\\\(["\\]\)/\1/g' ;;
+    \'*\') v="${v#\'}"; printf '%s\n' "${v%\'}" ;;
+    *) printf '%s\n' "$v" ;;
+  esac
+}
 [ -n "$WHO" ] || WHO="$(existing HQ_WHO)"
 if [ -z "$WHO" ]; then
   full="$(id -F 2>/dev/null || true)"; WHO="${full%% *}"; [ -n "$WHO" ] || WHO="$USER"
