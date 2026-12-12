@@ -188,6 +188,61 @@ check "clean tree" '[ -z "$(git -C "$T/A" status --porcelain)" ]'
 check "no conflict markers in history tip" '! git -C "$T/A" grep -q -e "^<<<<<<< " -e "^>>>>>>> " HEAD -- .'
 check "remote has everything" '[ "$(git -C "$T/A" rev-list --count origin/main..main)" = "0" ]'
 
+echo "== hq init on a fresh template copy"
+export GIT_ALLOW_PROTOCOL=file  # init must only ever reach the local test remote
+fresh() {  # fresh <dir> [remote]: a copy of this template as a new git repo, optionally pushed to a bare remote
+  mkdir -p "$1" && ( cd "$SRC" && tar --exclude=.git -cf - . ) | ( cd "$1" && tar -xf - )
+  ( cd "$1" && rm -rf updates now.md index.md log.md machines mailbox && git init -q -b main && git config user.email t@e.x \
+    && git config user.name t && git add -A && git commit -qm template )
+  if [ -n "${2:-}" ]; then git init -q --bare -b main "$2" && git -C "$1" remote add origin "$2" && git -C "$1" push -q origin main; fi
+}
+I() { HQ_DIR="$T/F" HQ_MACHINE=fresh HQ_REPOS_FILE="$T/reposB" "$PY" "$T/F/bin/hq" "$@"; }
+fresh "$T/F" "$T/F-remote.git"
+cat > "$T/initcheck.py" <<'PY'
+import json, sys
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+what, root = sys.argv[1], sys.argv[2]
+if what == "config":
+    c = json.load(open(root + "/.hq/config.json"))
+    ok = (c["engine"]["source"].endswith("/hq-for-agents.git") and c["snapshot_skip"] == "*brain*,*private*"
+          and list(c)[:4] == ["surfaces", "snapshot_skip", "claude_accounts", "claude_login_rules"])
+else:  # the built-in default for a new AGENTS.md equals the template's own sections
+    spec = spec_from_loader("hq", SourceFileLoader("hq", root + "/bin/hq")); hq = module_from_spec(spec); spec.loader.exec_module(hq)
+    text = open(root + "/AGENTS.md").read()
+    ok = text.startswith(hq.AGENTS_TITLE + "\n") and text.split("<!-- /hq:protocol -->", 1)[1].lstrip("\n") == hq.DEFAULT_AGENTS_OWNER
+sys.exit(0 if ok else 1)
+PY
+check "the default AGENTS.md matches the template's own sections" '"$PY" "$T/initcheck.py" agents "$SRC"'
+out=$(I init -s human 2>&1); echo "$out" | sed 's/^/    /'
+check "hq init sets engine.source and keeps the other keys in order" '"$PY" "$T/initcheck.py" config "$T/F"'
+check "hq init builds the first views and pushes them" '[[ "$out" == *"pushed to GitHub"* ]] && [ -f "$T/F/now.md" ] && [ -f "$T/F/index.md" ] && [ "$(git -C "$T/F" rev-list --count origin/main..main)" = 0 ] && [ -z "$(git -C "$T/F" status --porcelain)" ]'
+check "hq init takes no machine snapshot" '[ ! -e "$T/F/machines/alex-fresh.json" ]'
+check "hq init keeps the template's AGENTS.md and areas" 'diff -q "$SRC/AGENTS.md" "$T/F/AGENTS.md" >/dev/null && grep -q "^title: Work" "$T/F/areas/work/README.md"'
+out=$(I log done personal/first "First update in a new HQ" -m "x" --new -s codex 2>&1); check "a fresh HQ takes its first update" '[[ "$out" == *"pushed to GitHub"* ]]'
+out=$(I context 2>&1); check "context works in a fresh HQ" '[[ "$out" == *"First update in a new HQ"* || "$out" == *"personal/first"* ]]'
+I msg alex-codex@fresh "Hello from init" -m "x" -s claude-code >/dev/null 2>&1
+out=$(I inbox -s codex 2>&1); check "msg and inbox work in a fresh HQ" '[[ "$out" == *"Hello from init"* ]]'
+out=$(I build 2>&1); check "build is idempotent in a fresh HQ" '[[ "$out" == *"nothing changed"* ]]'
+out=$(I init -s human 2>&1); check "a second hq init is refused once updates exist" '[[ "$out" == *"already has updates"* ]]'
+# a copy with no AGENTS.md and no areas, and one whose AGENTS.md lacks the protocol block; no remote
+fresh "$T/G"; rm -rf "$T/G/areas" "$T/G/AGENTS.md"; git -C "$T/G" add -A; git -C "$T/G" commit -qm bare
+out=$(HQ_DIR="$T/G" HQ_MACHINE=fresh "$PY" "$T/G/bin/hq" init -s human 2>&1)
+check "a missing AGENTS.md and area are created" '[[ "$out" == *"committed locally"* ]] && grep -q "^## Read on need, never routinely" "$T/G/AGENTS.md" && grep -q "^## Areas" "$T/G/AGENTS.md" && [ -f "$T/G/areas/personal/README.md" ] && grep -q "Personal" "$T/G/index.md"'
+fresh "$T/H"; ( cd "$T/H" && perl -0pi -e 's/<!-- hq:protocol -->.*<!-- \/hq:protocol -->\n\n//s; s/^## Areas/Custom owner line.\n\n## Areas/m' AGENTS.md && git commit -qam "no block" )
+headH=$(git -C "$T/H" rev-parse HEAD)
+echo "Unsaved line." >> "$T/H/AGENTS.md"
+out=$(HQ_DIR="$T/H" HQ_MACHINE=fresh "$PY" "$T/H/bin/hq" init -s human 2>&1)
+check "hq init refuses to commit unsaved edits to AGENTS.md" '[[ "$out" == *"unsaved edits to AGENTS.md"* ]] && [ "$(git -C "$T/H" rev-parse HEAD)" = "$headH" ] && tail -1 "$T/H/AGENTS.md" | grep -q "Unsaved line."'
+git -C "$T/H" checkout -q -- AGENTS.md
+perl -pi -e 's/"surfaces": \{\}/"surfaces": {"my-tool": "Mine"}/' "$T/H/.hq/config.json"
+out=$(HQ_DIR="$T/H" HQ_MACHINE=fresh "$PY" "$T/H/bin/hq" init -s human 2>&1)
+check "hq init refuses to commit unsaved edits to .hq/config.json" '[[ "$out" == *"unsaved edits to .hq/config.json"* ]] && [ "$(git -C "$T/H" rev-parse HEAD)" = "$headH" ] && grep -q "my-tool" "$T/H/.hq/config.json"'
+git -C "$T/H" checkout -q -- .hq/config.json
+out=$(HQ_DIR="$T/H" HQ_MACHINE=fresh "$PY" "$T/H/bin/hq" init -s human 2>&1)
+check "a missing protocol block is added after the title, owner text kept" 'sed -n 3p "$T/H/AGENTS.md" | grep -q "<!-- hq:protocol -->" && grep -q "^## Read on need, never routinely" "$T/H/AGENTS.md" && grep -q "^Custom owner line.$" "$T/H/AGENTS.md" && [ "$(grep -c "^## Areas" "$T/H/AGENTS.md")" = 1 ]'
+unset GIT_ALLOW_PROTOCOL
+
 echo "== race: 12 simultaneous updates from two machines"
 B sync >/dev/null 2>&1; A sync >/dev/null 2>&1
 for i in 1 2 3 4 5 6; do
