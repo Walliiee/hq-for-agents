@@ -283,6 +283,32 @@ out=$(A whoami -s my-bot 2>&1); check "a tool added in .hq/config.json is accept
 out=$(A snapshot -s claude-code 2>&1); check "snapshot_skip comes from the repo config" '[[ "$out" == *"skipping acme/*, *brain*"* ]]'
 out=$(HQ_SNAPSHOT_SKIP=none A snapshot -s claude-code 2>&1); check "the environment wins over the repo config" '[[ "$out" == *"skipping none"* ]]'
 
+echo "== hq config: where each setting comes from"
+cfgline() { printf '%s\n' "$1" | grep -Eq "^$2 +$3 +\($4\)$"; }
+out=$(HQ_SNAPSHOT_SKIP=from-env A config 2>&1); check "config reports the environment when it wins" 'cfgline "$out" HQ_SNAPSHOT_SKIP from-env environment'
+printf 'HQ_SNAPSHOT_SKIP=from-file\n' > "$T/cfg-level"
+out=$(HQ_CONFIG="$T/cfg-level" A config 2>&1); check "config reports the machine file when it wins" 'cfgline "$out" HQ_SNAPSHOT_SKIP from-file "machine file"'
+out=$(A config 2>&1); check "config reports the repo config when it wins" 'cfgline "$out" HQ_SNAPSHOT_SKIP "acme/\*,\*brain\*" "repo config" && cfgline "$out" surfaces my-bot "repo config"'
+check "config reports a default as the default" 'cfgline "$out" HQ_SCAN_ROOTS "~" default'
+printf '# my own note\nHQ_WHO=old\nMY_OWN_THING=keep me\nexport HQ_MACHINE="old box"\nHQ_WHO=duplicate\n' > "$T/cfg-set"
+HQ_CONFIG="$T/cfg-set" A config set HQ_WHO newname >/dev/null 2>&1
+HQ_CONFIG="$T/cfg-set" A config set HQ_MACHINE "new box" >/dev/null 2>&1
+printf '# my own note\nHQ_WHO=newname\nMY_OWN_THING=keep me\nexport HQ_MACHINE="new box"\n' > "$T/cfg-want"
+check "config set changes one line and keeps every other line" 'cmp -s "$T/cfg-set" "$T/cfg-want"'
+HQ_CONFIG="$T/cfg-set" A config set HQ_SCAN_ROOTS "/srv/code:/srv/work dir" >/dev/null 2>&1
+out=$(HQ_CONFIG="$T/cfg-set" A config 2>&1)
+check "config set appends a missing key, quoted when needed" 'tail -1 "$T/cfg-set" | grep -qx "HQ_SCAN_ROOTS=\"/srv/code:/srv/work dir\"" && cfgline "$out" HQ_SCAN_ROOTS "/srv/code:/srv/work dir" "machine file"'
+HQ_CONFIG="$T/cfg-set" A config unset HQ_SCAN_ROOTS >/dev/null 2>&1
+check "config unset removes just that key" 'cmp -s "$T/cfg-set" "$T/cfg-want"'
+qv="Jo \"JJ\" O'Brien \\ co"
+HQ_CONFIG="$T/cfg-set" A config set HQ_SCAN_ROOTS "$qv" >/dev/null 2>&1
+out=$(HQ_CONFIG="$T/cfg-set" A config 2>&1)
+check "a value with both kinds of quotes and a backslash reads back as it was set" 'printf "%s\n" "$out" | grep -Fq "HQ_SCAN_ROOTS       $qv  (machine file)"'
+HQ_CONFIG="$T/cfg-set" A config unset HQ_SCAN_ROOTS >/dev/null 2>&1
+out=$(HQ_CONFIG="$T/cfg-set" A config set PATH /tmp 2>&1); check "an unknown key is refused" '[[ "$out" == *"unknown setting"* ]] && cmp -s "$T/cfg-set" "$T/cfg-want"'
+check "config set creates the file and its folder" 'HQ_CONFIG="$T/new/dir/env" A config set HQ_WHO zed >/dev/null 2>&1 && grep -qx "HQ_WHO=zed" "$T/new/dir/env"'
+out=$(A config set HQ_WHO x 2>&1); check "config set never writes to a machine file that is not a file" '[[ "$out" == *"not a file"* ]]'
+
 echo "== AGENTS.md: the shared protocol block"
 blk() { sed -n '/<!-- hq:protocol -->/,/<!-- \/hq:protocol -->/p' "$1"; }
 check "the protocol block is filled from engine/protocol.md" 'blk "$T/A/AGENTS.md" | grep -q "^## Read on need, never routinely" && ! blk "$T/A/AGENTS.md" | grep -q "The shared HQ protocol"'
@@ -316,6 +342,12 @@ check "install.sh links hq" '[ -L "$H/.local/bin/hq" ]'
 echo "HQ_SNAPSHOT_SKIP=mine/*" >> "$H/.config/hq/env"
 inst --no-tools
 check "a rerun keeps lines it does not manage" 'grep -q "^HQ_SNAPSHOT_SKIP=mine/\*$" "$H/.config/hq/env" && [ "$(grep -c "^HQ_WHO=" "$H/.config/hq/env")" = 1 ]'
+qname="John \"Johnny\" O'Brien"
+HQ_CONFIG="$H/.config/hq/env" A config set HQ_GIT_NAME "$qname" >/dev/null 2>&1
+HQ_CONFIG="$H/.config/hq/env" A config set HQ_GIT_EMAIL j@example.invalid >/dev/null 2>&1
+cp "$H/.config/hq/env" "$T/env-quotes"
+inst --no-tools; rc=$?
+check "a git name with both kinds of quotes survives install.sh" '[ "$rc" = 0 ] && cmp -s "$H/.config/hq/env" "$T/env-quotes"'
 inst --uninstall
 check "--uninstall removes the HQ section and the link" '! grep -q "hq:begin" "$H/.codex/AGENTS.md" 2>/dev/null && [ ! -e "$H/.local/bin/hq" ]'
 
@@ -395,6 +427,35 @@ B sync >/dev/null 2>&1
 check "the other machine runs the new engine after a sync" '[ "$(B version)" = "hq 9.9.9" ] && blk "$T/B/AGENTS.md" | grep -q "Protocol marker two."'
 out=$(A upgrade -s claude-code 2>&1); check "a second upgrade finds nothing to do" '[[ "$out" == *"already current at 9.9.9"* ]]'
 git -C "$T/A" checkout -q -- areas/work/app.md
+unset GIT_ALLOW_PROTOCOL
+
+echo "== versions across machines"
+export GIT_ALLOW_PROTOCOL=file
+A sync >/dev/null 2>&1; B sync >/dev/null 2>&1
+# B ships a newer engine with a plain git push; its now.md says which engine rendered it
+( cd "$T/B" && perl -pi -e 's/^VERSION = ".*"$/VERSION = "9.9.10"/; s/The meta view across every area/The meta view (engine 9.9.10) across every area/' bin/hq \
+  && git add bin/hq && git commit -qm "engine 9.9.10" && git push -q origin main )
+out=$(A log done work/app "Logged while a newer engine waits" -m x -s cursor 2>&1); echo "$out" | sed 's/^/    /'
+check "the old engine hands over to the newer one it pulled" '[[ "$out" == *"newer hq engine"* ]] && [ "$(A version)" = "hq 9.9.10" ]'
+check "the views were rebuilt by the new engine, not the old one" 'grep -q "The meta view (engine 9.9.10)" "$T/A/now.md" && [ -z "$(git -C "$T/A" status --porcelain)" ]'
+check "the update and the new views are pushed" 'git -C "$T/A" ls-tree -r --name-only origin/main updates | grep -q logged-while-a-newer-engine-waits && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ] && git -C "$T/A" show origin/main:now.md | grep -q "engine 9.9.10"'
+( cd "$T/A" && perl -pi -e 's/"engine": \{"source"/"engine": {"min": "99.0.0", "source"/' .hq/config.json )
+out=$(A log done work/app "Too old to write" -m x -s cursor 2>&1)
+check "an engine older than engine.min refuses to write" '[[ "$out" == *"needs engine >= 99.0.0; you run 9.9.10"* ]] && ! ls "$T/A/updates/"*/*/*too-old-to-write.md >/dev/null 2>&1'
+out=$(A build 2>&1); check "a plain hq build is refused below engine.min too" '[[ "$out" == *"needs engine >= 99.0.0"* ]] && [ -z "$(git -C "$T/A" status --porcelain -- now.md index.md machines areas)" ]'
+out=$(A context work/app --no-pull 2>&1); check "reads still work below engine.min" '[[ "$out" == *"The app"* ]]'
+out=$(A doctor 2>&1); check "doctor names the engine and engine.min" '[[ "$out" == *"FIX  engine 9.9.10 (this HQ needs >= 99.0.0)"* ]]'
+git -C "$T/A" checkout -q -- .hq/config.json
+out=$(A doctor 2>&1); check "doctor is fine with the engine once it is new enough" '[[ "$out" == *"ok   engine 9.9.10"* ]]'
+# B raises engine.min with a plain git push and no new bin/hq: A learns of it only from the pull inside its command
+B sync >/dev/null 2>&1
+( cd "$T/B" && perl -pi -e 's/"engine": \{"source"/"engine": {"min": "99.0.0", "source"/' .hq/config.json \
+  && git add .hq/config.json && git commit -qm "engine.min 99.0.0" && git push -q origin main )
+out=$(A log done work/app "Logged as the minimum rose" -m x -s cursor 2>&1)
+check "a minimum raised by the pull stops the rebuild and the push" '[[ "$out" == *"committed locally, not pushed"*"engine.min to 99.0.0"* ]] && ! git -C "$T/A" ls-tree -r --name-only origin/main updates | grep -q logged-as-the-minimum-rose && [ "$(git -C "$T/A" rev-list --count origin/main..main)" -ge 1 ]'
+( cd "$T/B" && git revert --no-edit HEAD >/dev/null && git push -q origin main )
+git -C "$T/A" pull -q --rebase origin main  # what the refusal tells the owner to run
+out=$(A sync 2>&1); check "the held-back update goes up once the minimum allows this engine" 'git -C "$T/A" ls-tree -r --name-only origin/main updates | grep -q logged-as-the-minimum-rose && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'
 unset GIT_ALLOW_PROTOCOL
 
 echo
