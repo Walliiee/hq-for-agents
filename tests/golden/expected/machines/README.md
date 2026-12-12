@@ -1,7 +1,7 @@
 <!-- hq:generated -->
 # Machines
 
-Local repo state on each machine, written by `hq snapshot` (it runs with every `hq log` and `hq sync`). Check it before switching Macs: anything listed under not pushed or uncommitted exists only on that machine. Ahead counts are as of each repo's last fetch.
+Local repo state on each machine, written by `hq snapshot` (it runs with every `hq log` and `hq sync`). Check it before switching machines: anything listed under not pushed or uncommitted exists only on that machine. Ahead counts are as of each repo's last fetch.
 
 ## laptop (alex)
 
