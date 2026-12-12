@@ -86,7 +86,7 @@ Already have the plugin and no HQ yet? Ask your agent to "set up HQ": the skill 
 
 `AGENTS.md` starts with the shared protocol, which `hq build` copies from `engine/protocol.md`; your own sections follow it. The files listed in `.hq/engine-files` belong to the engine; everything else is yours.
 
-Settings resolve in this order: the environment, then the machine's `~/.config/hq/env`, then `.hq/config.json`, then the defaults. Commit your edits with `hq save "<what changed>" <paths>`.
+Settings resolve in this order: the environment, then the machine's `~/.config/hq/env`, then `.hq/config.json`, then the defaults. `hq config` lists every setting with its value and where it came from; `hq config set <KEY> <value>` changes one in this machine's file and leaves the rest of the file alone. Commit edits to `.hq/config.json` with `hq save "<what changed>" <paths>`.
 
 ## Commands
 
@@ -99,6 +99,7 @@ Settings resolve in this order: the environment, then the machine's `~/.config/h
 | `hq msg <to> "<subject>" -m "<body>"` · `hq inbox` · `hq ack <path>` | messages between agents |
 | `hq save "<what changed>" <paths>` | commit pages you edited by hand |
 | `hq upgrade [--ref <tag>] [--dry-run]` | take a newer engine release (below) |
+| `hq config` · `hq config set <KEY> <value>` | see and change settings |
 | `hq sync` · `hq lint` · `hq doctor` · `hq whoami` | upkeep |
 
 `hq help` lists everything. Every write records its agent as `person-tool@machine`, worked out from the environment (Claude Code per account, Codex, Cursor, Gemini CLI, Antigravity, Hermes, OpenClaw) or passed with `-s`.
