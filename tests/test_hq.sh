@@ -15,7 +15,8 @@ TEMPLATE=1; [ -n "$(ls "$SRC/updates" 2>/dev/null)" ] && TEMPLATE=0
 tcheck(){ if [ "$TEMPLATE" = 1 ]; then check "$@"; else SKIP=$((SKIP+1)); echo "  skip $1 (template only)"; fi; }
 
 export HQ_CONFIG=/dev/null HQ_GIT_NAME="Test" HQ_GIT_EMAIL="test@example.invalid" HQ_WHO=alex PYTHONDONTWRITEBYTECODE=1
-unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CONFIG_DIR HQ_SURFACE HQ_CLAUDE_ACCOUNTS HQ_SNAPSHOT_SKIP
+# nothing from the shell running the tests may steer them, least of all towards a real HQ
+unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CONFIG_DIR HQ_SURFACE HQ_CLAUDE_ACCOUNTS HQ_SNAPSHOT_SKIP HQ_DIR HQ_MACHINE HQ_REPOS_FILE
 
 # --- fake code repos for snapshots
 mkdir -p "$T/code"
