@@ -2,6 +2,19 @@ name: test
 on:
   push:
     branches: [main]
+    # An HQ made from this template pushes to main on every `hq log`. Those pushes only touch HQ's own
+    # data, so they do not run the engine's tests; a push that changes anything else still does.
+    paths-ignore:
+      - "updates/**"
+      - "areas/**"
+      - "learnings/**"
+      - "mailbox/**"
+      - "machines/**"
+      - "sources/**"
+      - "now.md"
+      - "index.md"
+      - "log.md"
+      - ".hq/compiled"
   pull_request:
 jobs:
   test:
