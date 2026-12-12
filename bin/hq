@@ -308,8 +308,19 @@ def load_env_file():
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            vals[k.strip()] = os.path.expanduser(v.strip().strip('"').strip("'"))
+            vals[k.strip()] = os.path.expanduser(env_file_read(v))
     return cfg, vals
+
+
+def env_file_read(v):
+    """The value of one machine-file line. "..." may escape a double quote or a backslash with a backslash (how
+    `hq config set` writes a value that holds both kinds of quotes); '...' is taken as it stands."""
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        return re.sub(r'\\(["\\])', r"\1", v[1:-1])
+    if len(v) >= 2 and v[0] == v[-1] == "'":
+        return v[1:-1]
+    return v.strip('"').strip("'")
 
 
 def default_machine():
@@ -411,14 +422,24 @@ def detect_surface(claude_accounts=None):
 class Ctx:
     def __init__(self, surface=None):
         self.config_file, self.env = load_env_file()
+        self.settings = {}  # KEY -> (value, where it came from), for `hq config`
 
-        def g(k, d=""):
-            return os.environ.get(k) or self.env.get(k) or d
+        def g(k, d="", repo="", default_from="default"):
+            """One setting: the environment, then the machine file, then the repo config, then the default."""
+            for value, source in ((os.environ.get(k), "environment"), (self.env.get(k), "machine file"),
+                                  (repo, "repo config"), (d, default_from)):
+                if callable(value):
+                    value = value()  # a default that costs something is only worked out when needed
+                if value:
+                    self.settings[k] = (value, source)
+                    return value
+            self.settings[k] = ("", "unset")
+            return ""
 
         here = Path(os.path.realpath(__file__)).parent.parent
-        self.root = Path(os.path.expanduser(g("HQ_DIR", str(here)))).resolve()
-        self.who = slug(g("HQ_WHO") or os.environ.get("USER", "someone")) or "someone"
-        self.machine = slug(g("HQ_MACHINE") or default_machine()) or "machine"
+        self.root = Path(os.path.expanduser(g("HQ_DIR", str(here), default_from="default: this clone"))).resolve()
+        self.who = slug(g("HQ_WHO", os.environ.get("USER", "someone"), default_from="default: your login")) or "someone"
+        self.machine = slug(g("HQ_MACHINE", default_machine, default_from="default: this computer's name")) or "machine"
         self.repos_file = Path(os.path.expanduser(g("HQ_REPOS_FILE", "~/.config/hq/repos")))
         self.scan_roots = [Path(os.path.expanduser(p)) for p in g("HQ_SCAN_ROOTS", "~").split(":") if p]
         self.git_name = g("HQ_GIT_NAME")
@@ -430,13 +451,19 @@ class Ctx:
                 SURFACES[slug(k)] = str(v)
         repo_accounts = self.repo_config.get("claude_accounts") or {}
         repo_accounts = " ".join(f"{d}={n}" for d, n in repo_accounts.items()) if isinstance(repo_accounts, dict) else ""
-        self.claude_accounts = parse_claude_accounts(g("HQ_CLAUDE_ACCOUNTS") or repo_accounts)
-        skip = g("HQ_SNAPSHOT_SKIP") or str(self.repo_config.get("snapshot_skip") or DEFAULT_SNAPSHOT_SKIP)
+        self.claude_accounts = parse_claude_accounts(g("HQ_CLAUDE_ACCOUNTS", repo=repo_accounts))
+        skip = g("HQ_SNAPSHOT_SKIP", DEFAULT_SNAPSHOT_SKIP, repo=str(self.repo_config.get("snapshot_skip") or ""))
         self.snapshot_skip = [p.strip().lower() for p in skip.split(",")
                               if p.strip() and p.strip().lower() != "none"]
-        raw = surface or g("HQ_SURFACE") or detect_surface(self.claude_accounts)
+        env_surface = g("HQ_SURFACE")
+        detected = "" if surface or env_surface else detect_surface(self.claude_accounts)
+        raw = surface or env_surface or detected
+        if surface:
+            self.settings["HQ_SURFACE"] = (surface, "-s on the command line")
+        elif detected:
+            self.settings["HQ_SURFACE"] = (detected, "detected from the environment")
         self.surface = slug(raw) if raw else ""
-        self.surface_guessed = not (surface or g("HQ_SURFACE"))
+        self.surface_guessed = not (surface or env_surface)
         self.surface_error = "" if not self.surface or known_surface(self.surface) else unknown_surface_msg(self.surface)
 
     @property
@@ -641,9 +668,15 @@ def push(ctx, timeout=45):
             return "pushed"
         out = (r.stdout or "") + (r.stderr or "")
         if re.search(r"rejected|fetch first|non-fast-forward", out):
+            before = engine_bytes(ctx)
             p = pull(ctx)
             if p != "ok":
                 return p
+            if pulled_new_engine(ctx, before):
+                return "reexec"
+            want = engine_too_old(ctx, reload=True)
+            if want:
+                return "too-old:" + want
             rebuild_commit(ctx)
             continue
         if r.returncode == 124 or NET_ERR.search(out):
@@ -664,6 +697,11 @@ def say_push(result):
         return "pushed to GitHub"
     if result == "local":
         return "saved locally"
+    if result == "reexec":
+        return "committed; the pull brought a newer hq engine, which now rebuilds the views and pushes"
+    if result.startswith("too-old:"):
+        return (f"committed locally, not pushed: the pull raised this HQ's engine.min to {result[8:]} and you run "
+                f"{VERSION}. Take a newer engine (`hq upgrade`), then run `hq sync`.")
     if result == "no-remote":
         return "committed locally (this clone has no GitHub remote)"
     if result == "offline":
@@ -1076,7 +1114,7 @@ def render_index(D):
 def render_machines(D):
     L = [GENERATED, "# Machines", "",
          "Local repo state on each machine, written by `hq snapshot` (it runs with every `hq log` and `hq sync`). "
-         "Check it before switching Macs: anything listed under not pushed or uncommitted exists only on that machine. "
+         "Check it before switching machines: anything listed under not pushed or uncommitted exists only on that machine. "
          "Ahead counts are as of each repo's last fetch.", ""]
     if not D.machines:
         L.append("No snapshots yet.")
@@ -1424,21 +1462,67 @@ def parse_block(text):
     return meta
 
 
+def engine_bytes(ctx):
+    try:
+        return (ctx.root / "bin" / "hq").read_bytes()
+    except OSError:
+        return None
+
+
+def pulled_new_engine(ctx, before):
+    """True when a pull just replaced bin/hq: the rest of this command must run on the new engine, so the
+    views are never rebuilt and pushed by the code already in memory (main() re-executes it)."""
+    if before is not None and engine_bytes(ctx) != before:
+        ctx.reexec = True
+        return True
+    return False
+
+
 def sync_remote(ctx, committed):
     """Rebase local commits onto GitHub, rebuild the views from the merged state, push."""
+    before = engine_bytes(ctx)
     pulled = pull(ctx)
     if pulled == "no-remote":
         return "no-remote" if committed else "nothing"
     if pulled == "offline" or pulled.startswith(("conflict:", "error:")):
         return pulled if (committed or unpushed_count(ctx)) or pulled.startswith("conflict:") else "nothing"
+    if pulled_new_engine(ctx, before):
+        return "reexec"
+    want = engine_too_old(ctx, reload=True)
+    if want:  # the pull raised engine.min past this engine: keep the commit, rebuild and push nothing
+        return "too-old:" + want
     rebuild_commit(ctx)
     if unpushed_count(ctx) == 0:
         return "nothing"
     return push(ctx)
 
 
+def engine_min(ctx):
+    engine = ctx.repo_config.get("engine")
+    return str(engine.get("min") or "").strip() if isinstance(engine, dict) else ""
+
+
+def engine_too_old(ctx, reload=False):
+    """The engine.min this HQ asks for, when the running engine is older; else "". reload reads .hq/config.json
+    again first: a pull may have just raised the minimum."""
+    if reload:
+        ctx.repo_config = load_repo_config(ctx.root)
+    want = engine_min(ctx)
+    return want if want and version_key(want) and version_key(VERSION) and version_key(VERSION) < version_key(want) else ""
+
+
+def refuse_old_engine(ctx):
+    """Every write starts here: reads keep working, but views written by an engine older than engine.min would
+    disagree with the ones the newer engines write. `hq upgrade` is the way out, so it does not call this."""
+    want = engine_too_old(ctx)
+    if want:
+        die(f"this HQ needs engine >= {want}; you run {VERSION}. Run `git -C {ctx.root} pull` first, "
+            "or `hq upgrade` if that brings no newer engine.")
+
+
 def transact(ctx, mutate, message, do_snapshot=True, do_push=True, do_commit=True):
     """Lock, pull, change, snapshot, rebuild views, commit only our paths, push. Returns the push result."""
+    refuse_old_engine(ctx)
     try:
         ensure_repo(ctx, write=False)
         with Lock(ctx):
@@ -1695,6 +1779,7 @@ def cmd_build(ctx, a):
         res = transact(ctx, lambda: [], f"hq: rebuild views ({ctx.agent})", do_snapshot=False)
         print(f"build: {say_push(res) if res != 'nothing' else 'views already current'}")
     else:
+        refuse_old_engine(ctx)
         changed = build(ctx)
         print("rebuilt: " + (", ".join(changed) if changed else "nothing changed"))
 
@@ -1979,6 +2064,85 @@ def cmd_lint(ctx, a):
     print("\n".join(issues) if issues else "lint: clean")
 
 
+CONFIG_KEYS = ("HQ_WHO", "HQ_MACHINE", "HQ_DIR", "HQ_CLAUDE_ACCOUNTS", "HQ_SNAPSHOT_SKIP", "HQ_GIT_NAME",
+               "HQ_GIT_EMAIL", "HQ_REPOS_FILE", "HQ_SCAN_ROOTS", "HQ_SURFACE")
+CONFIG_HEADER = "# HQ settings for this machine. Change them with `hq config set <KEY> <value>`; lines you add yourself are kept."
+
+
+def env_file_value(v):
+    """A value as one line of the machine file: bare when plain, quoted otherwise."""
+    if "\n" in v or "\r" in v:
+        die("a setting is a single line")
+    if v == "" or re.fullmatch(r"[A-Za-z0-9._/@+:,*-]+", v):
+        return v
+    if '"' not in v and "\\" not in v:
+        return f'"{v}"'
+    if "'" not in v:
+        return f"'{v}'"
+    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'  # both kinds of quotes: env_file_read undoes this
+
+
+def write_machine_setting(ctx, key, value):
+    """Set (or with value None remove) one key in the machine file, leaving every other line as it was.
+    Returns True when the file changed."""
+    path = ctx.config_file
+    if path.exists() and not path.is_file():
+        die(f"{path} is not a file (HQ_CONFIG points at it), so there is no machine file to change")
+    target = path.resolve()  # write through a symlinked env file, not over the link
+    old = target.read_bytes().decode("utf-8") if target.is_file() else ""
+    pat = re.compile(r"^([ \t]*)(export[ \t]+)?" + re.escape(key) + r"[ \t]*=")
+    out, done = [], False
+    for line in old.splitlines(keepends=True):
+        m = pat.match(line)
+        if not m:
+            out.append(line)
+            continue
+        if done or value is None:
+            continue  # a duplicate line for the same key, or the line being removed
+        end = line[len(line.rstrip("\r\n")):]
+        out.append(f"{m.group(1)}{m.group(2) or ''}{key}={env_file_value(value)}{end or chr(10)}")
+        done = True
+    if value is not None and not done:
+        if not old:
+            out.append(CONFIG_HEADER + "\n")
+        elif not old.endswith("\n"):
+            out.append("\n")
+        out.append(f"{key}={env_file_value(value)}\n")
+    new = "".join(out)
+    if new == old:
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".hq-tmp")
+    tmp.write_bytes(new.encode("utf-8"))
+    if target.exists():
+        shutil.copymode(target, tmp)
+    os.replace(tmp, target)
+    return True
+
+
+def cmd_config(ctx, a):
+    if a.action in ("set", "unset"):
+        key = (a.key or "").strip()
+        if key not in CONFIG_KEYS:
+            die(f"unknown setting '{key}'. hq config {a.action} takes one of: {', '.join(CONFIG_KEYS)}")
+        if a.action == "set" and a.value is None:
+            die(f"hq config set {key} <value>  (an empty value: \"\")")
+        changed = write_machine_setting(ctx, key, a.value if a.action == "set" else None)
+        done = "set" if a.action == "set" else "removed"
+        print(f"{key} {done} in {tilde(ctx.config_file)}" if changed else f"{key}: {tilde(ctx.config_file)} already had that")
+        return
+    rows = [("HQ_CONFIG", tilde(ctx.config_file) + ("" if ctx.config_file.exists() else " (missing: run install.sh)"),
+             "environment" if os.environ.get("HQ_CONFIG") else "default")]
+    rows += [(k, *ctx.settings.get(k, ("", "unset"))) for k in CONFIG_KEYS]
+    extra = [k for k in SURFACES if k not in BUILTIN_SURFACES]
+    rows.append(("surfaces", ", ".join(extra), "repo config" if extra else "unset"))
+    engine = ctx.repo_config.get("engine") if isinstance(ctx.repo_config.get("engine"), dict) else {}
+    rows.append(("engine.source", engine.get("source") or DEFAULT_ENGINE_SOURCE, "repo config" if engine.get("source") else "default"))
+    rows.append(("engine.min", engine_min(ctx), "repo config" if engine_min(ctx) else "unset"))
+    for k, v, src in rows:
+        print(f"{k:<19} {v or '-'}  ({src})")
+
+
 def cmd_whoami(ctx, a):
     print(f"agent    {ctx.agent}" + ("  (tool guessed from the environment)" if ctx.surface and ctx.surface_guessed else ""))
     tool = ctx.surface_error or (surface_label(ctx.surface) if ctx.surface else "unknown: pass -s <tool>")
@@ -2008,7 +2172,10 @@ def cmd_doctor(ctx, a):
         print(f"{'ok ' if good else 'FIX'}  {text}" + (f"\n     -> {fix}" if fix and not good else ""))
 
     line(sys.version_info >= (3, 9), f"python {sys.version.split()[0]}", "install Python 3.9+")
-    line(shutil.which("git") is not None, "git on PATH", "install git (xcode-select --install)")
+    want = engine_min(ctx)
+    line(not engine_too_old(ctx), f"engine {VERSION}" + (f" (this HQ needs >= {want})" if want else ""),
+         f"git -C {ctx.root} pull: this machine runs an engine older than engine.min in .hq/config.json")
+    line(shutil.which("git") is not None, "git on PATH", "install git (macOS: xcode-select --install; Linux: your package manager)")
     line((ctx.root / ".git").exists(), f"HQ clone at {ctx.root}", "clone your HQ repo to ~/hq (README.md)")
     if not (ctx.root / ".git").exists():
         sys.exit(1)
@@ -2087,6 +2254,97 @@ def cmd_merge_driver(ctx, a):
         r = run(["git", "merge-file", "-p", "-L", "mine", "-L", "base", "-L", "theirs", *files])
     Path(a.current).write_text(r.stdout, encoding="utf-8")
     sys.exit(0 if r.returncode == 0 else 1)
+
+
+# ---------------------------------------------------------------- init
+
+AGENTS_TITLE = "# HQ: protocol for agents"
+# The owner's own sections of a new AGENTS.md, exactly as the template has them (a test keeps the two equal).
+DEFAULT_AGENTS_OWNER = (
+    "## Areas\n\n"
+    "<!-- Make it yours: one row per area. Each area is a folder under areas/ with a README.md. -->\n\n"
+    "| Slug | Area |\n|---|---|\n"
+    "| `work` | Paid work and side projects |\n"
+    "| `personal` | Your own AI setup, tools and learning |\n\n"
+    "`hq context` lists the projects in each. Add an area by creating `areas/<slug>/README.md` (copy an existing one) "
+    "and a row here.\n\n"
+    "## What does not go here\n\n"
+    "<!-- Make it yours: name the systems that hold what HQ should only link to. -->\n\n"
+    "- Code (it lives in project repos), task lists (they live in your task tracker), meeting notes, anything restricted, "
+    "secrets, and personal data such as contact details, client names or children's details.\n"
+    "- Everyone with access to this repo can read all of it. Link to where things live instead.\n"
+)
+
+
+def cmd_init(ctx, a):
+    """Prepare a fresh copy of the template: engine source, AGENTS.md with its protocol block, one area, first views."""
+    require_surface(ctx)
+    ensure_repo(ctx, write=False)
+    if load_updates(ctx):
+        die("this HQ already has updates, so it is set up; hq init only prepares a fresh copy of the template. "
+            f"To connect another machine, run {ctx.root}/install.sh there.")
+    cfg_path = ctx.root / ".hq" / "config.json"
+    cfg = {}
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(read(cfg_path))
+        except ValueError as e:
+            die(f"{cfg_path} is not valid JSON ({e}); fix it, then run hq init again")
+        if not isinstance(cfg, dict):
+            die(f"{cfg_path} must hold a JSON object; fix it, then run hq init again")
+    if "engine" in cfg and not isinstance(cfg["engine"], dict):
+        die(f'"engine" in {cfg_path} must be an object, for example {{"source": "{DEFAULT_ENGINE_SOURCE}"}}')
+    done = []
+
+    def mutate():
+        agents = ctx.root / "AGENTS.md"
+        writes = ["log.md"]  # the files init is about to change: none may hold unsaved edits, or they would ride along
+        if not (cfg.get("engine") or {}).get("source"):
+            writes.append(ctx.rel(cfg_path))
+        if not agents.is_file() or replace_block(read(agents), "protocol", "") is None:
+            writes.append("AGENTS.md")
+        if not any((ctx.root / "areas").glob("*/README.md")):
+            writes.append("areas/personal/README.md")
+        dirty = changed_paths(ctx, writes)
+        if dirty:
+            die("hq init would commit your unsaved edits to " + ", ".join(dirty) + ". Save them first "
+                f"(hq save \"<what changed>\" {' '.join(dirty)}) or discard them, then run hq init again.")
+        paths = []
+        engine = dict(cfg.get("engine") or {})
+        if not engine.get("source"):
+            engine["source"] = DEFAULT_ENGINE_SOURCE
+            cfg["engine"] = engine
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            paths.append(ctx.rel(cfg_path))
+            done.append(f"hq upgrade takes new releases from {DEFAULT_ENGINE_SOURCE} (engine.source in .hq/config.json)")
+        if not agents.is_file():
+            agents.write_text(f"{AGENTS_TITLE}\n\n<!-- hq:protocol -->\n<!-- /hq:protocol -->\n\n{DEFAULT_AGENTS_OWNER}",
+                              encoding="utf-8")
+            paths.append("AGENTS.md")
+            done.append("wrote AGENTS.md: the shared protocol, then your Areas and What does not go here")
+        elif replace_block(read(agents), "protocol", "") is None:
+            agents.write_text(insert_block_after_h1(read(agents), "protocol", ""), encoding="utf-8")
+            paths.append("AGENTS.md")
+            done.append("added the shared protocol block to AGENTS.md, after its title; the rest is untouched")
+        if not (ctx.root / PROTOCOL_SOURCE).is_file():
+            warn(f"no {PROTOCOL_SOURCE} here, so the protocol block in AGENTS.md stays empty until hq upgrade brings it")
+        if not any((ctx.root / "areas").glob("*/README.md")):
+            page = ctx.root / "areas" / "personal" / "README.md"
+            page.parent.mkdir(parents=True, exist_ok=True)
+            page.write_text(area_page_text("Personal", "Your own AI setup, tools and learning.", 1), encoding="utf-8")
+            paths.append(ctx.rel(page))
+            done.append("added the area personal (areas/personal/README.md)")
+        paths.append(append_log(ctx, now(), "init", "-", "HQ set up from the template", ctx.agent))
+        return paths
+
+    # no machine snapshot: install.sh takes the first one, once it knows the repo is private
+    res = transact(ctx, mutate, f"hq: init ({ctx.agent})", do_snapshot=False)
+    for line in done or ["engine source, AGENTS.md and areas were already in place"]:
+        print(f"init: {line}")
+    print(f"init: first views built; {say_push(res) if res != 'nothing' else 'nothing new to push'}")
+    print(f"next: {ctx.root}/install.sh --machine <short name> on each machine, then make it yours: the Areas table "
+          "in AGENTS.md (one areas/<slug>/README.md per area) and .hq/config.json")
 
 
 # ---------------------------------------------------------------- upgrade
@@ -2294,7 +2552,9 @@ Keep it healthy
   hq snapshot        refresh this machine's repo state (--discover to rescan)
   hq pending         updates not yet folded into the pages;  hq compiled <path>... marks them
   hq lint            stale, broken or orphaned things      hq build [--commit]  regenerate the views
+  hq init            set up a fresh copy of the template (once, before install.sh)
   hq upgrade [--ref <tag>] [--dry-run]   take a newer engine release: only the files in .hq/engine-files change
+  hq config [set|unset <KEY> [<value>]]  every setting and where it comes from; set one for this machine
   hq whoami | hq doctor | hq path | hq version
 Who wrote what: every write records person-tool@machine. Tools (-s): {surface_choices()}
 Without a shell, end your reply with an `hq` block (see AGENTS.md) and someone relays it: hq log --from-block
@@ -2398,6 +2658,11 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=40)
     sub.add_parser("lint", parents=[common])
     sub.add_parser("whoami", parents=[common])
+    sub.add_parser("init", parents=[common])
+    p = sub.add_parser("config", parents=[common])
+    p.add_argument("action", nargs="?", choices=("set", "unset"))
+    p.add_argument("key", nargs="?")
+    p.add_argument("value", nargs="?")
     p = sub.add_parser("upgrade", parents=[common])
     p.add_argument("--ref", help="a tag or branch at the engine source (default: its newest vX.Y.Z tag)")
     p.add_argument("--source", help="the engine repo (default: engine.source in .hq/config.json, else the public one)")
@@ -2421,8 +2686,15 @@ def main(argv=None):
     handlers = {"log": cmd_log, "new": cmd_new, "set": cmd_set, "save": cmd_save, "context": cmd_context,
                 "msg": cmd_msg, "inbox": cmd_inbox, "ack": cmd_ack, "sync": cmd_sync, "snapshot": cmd_snapshot,
                 "build": cmd_build, "pending": cmd_pending, "compiled": cmd_compiled, "find": cmd_find,
-                "lint": cmd_lint, "whoami": cmd_whoami, "upgrade": cmd_upgrade, "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
+                "lint": cmd_lint, "whoami": cmd_whoami, "config": cmd_config, "upgrade": cmd_upgrade, "init": cmd_init,
+                "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
     handlers[a.cmd](ctx, a)
+    if getattr(ctx, "reexec", False):  # a pull replaced bin/hq: let the new engine rebuild the views and push
+        os.environ["HQ_DIR"] = str(ctx.root)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        new_hq = str(ctx.root / "bin" / "hq")
+        os.execv(sys.executable, [sys.executable, new_hq, "sync", "--no-snapshot", "-s", ctx.surface or "hq-sync"])
 
 
 if __name__ == "__main__":
