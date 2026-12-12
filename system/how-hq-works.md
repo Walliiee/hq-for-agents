@@ -53,7 +53,7 @@ A real conflict happens only when two machines edit the same hand-written lines 
 Machines pull at different times, so for a while some run an older `bin/hq` than others. Two rules keep the views consistent:
 
 - **Re-exec after pull.** When a pull brings a different `bin/hq`, `hq` finishes the command it was running (your update is committed), skips rebuilding the views with the code already in memory, and hands over to the new engine (`hq sync --no-snapshot`), which rebuilds and pushes.
-- **`engine.min`.** In `.hq/config.json`, `"engine": {"min": "X.Y.Z"}` makes an older engine refuse every write with "run `git -C <hq> pull` first". Reads keep working. `hq doctor` shows the engine version and the minimum.
+- **`engine.min`.** In `.hq/config.json`, `"engine": {"min": "X.Y.Z"}` makes an older engine refuse every write, `hq build` included, with "run `git -C <hq> pull` first". Reads keep working. The minimum is read again after every pull: if it has just risen past the running engine, the update stays committed locally and nothing is rebuilt or pushed until the machine has a newer engine (`hq upgrade` is never refused). `hq doctor` shows the engine version and the minimum.
 
 ## Offline and sandboxed agents
 

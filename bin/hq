@@ -674,6 +674,9 @@ def push(ctx, timeout=45):
                 return p
             if pulled_new_engine(ctx, before):
                 return "reexec"
+            want = engine_too_old(ctx, reload=True)
+            if want:
+                return "too-old:" + want
             rebuild_commit(ctx)
             continue
         if r.returncode == 124 or NET_ERR.search(out):
@@ -696,6 +699,9 @@ def say_push(result):
         return "saved locally"
     if result == "reexec":
         return "committed; the pull brought a newer hq engine, which now rebuilds the views and pushes"
+    if result.startswith("too-old:"):
+        return (f"committed locally, not pushed: the pull raised this HQ's engine.min to {result[8:]} and you run "
+                f"{VERSION}. Take a newer engine (`hq upgrade`), then run `hq sync`.")
     if result == "no-remote":
         return "committed locally (this clone has no GitHub remote)"
     if result == "offline":
@@ -1482,6 +1488,9 @@ def sync_remote(ctx, committed):
         return pulled if (committed or unpushed_count(ctx)) or pulled.startswith("conflict:") else "nothing"
     if pulled_new_engine(ctx, before):
         return "reexec"
+    want = engine_too_old(ctx, reload=True)
+    if want:  # the pull raised engine.min past this engine: keep the commit, rebuild and push nothing
+        return "too-old:" + want
     rebuild_commit(ctx)
     if unpushed_count(ctx) == 0:
         return "nothing"
@@ -1493,17 +1502,27 @@ def engine_min(ctx):
     return str(engine.get("min") or "").strip() if isinstance(engine, dict) else ""
 
 
-def engine_too_old(ctx):
-    """The engine.min this HQ asks for, when the running engine is older; else ""."""
+def engine_too_old(ctx, reload=False):
+    """The engine.min this HQ asks for, when the running engine is older; else "". reload reads .hq/config.json
+    again first: a pull may have just raised the minimum."""
+    if reload:
+        ctx.repo_config = load_repo_config(ctx.root)
     want = engine_min(ctx)
     return want if want and version_key(want) and version_key(VERSION) and version_key(VERSION) < version_key(want) else ""
 
 
+def refuse_old_engine(ctx):
+    """Every write starts here: reads keep working, but views written by an engine older than engine.min would
+    disagree with the ones the newer engines write. `hq upgrade` is the way out, so it does not call this."""
+    want = engine_too_old(ctx)
+    if want:
+        die(f"this HQ needs engine >= {want}; you run {VERSION}. Run `git -C {ctx.root} pull` first, "
+            "or `hq upgrade` if that brings no newer engine.")
+
+
 def transact(ctx, mutate, message, do_snapshot=True, do_push=True, do_commit=True):
     """Lock, pull, change, snapshot, rebuild views, commit only our paths, push. Returns the push result."""
-    want = engine_too_old(ctx)
-    if want:  # reads keep working; writes from an old engine would publish views the new one disagrees with
-        die(f"this HQ needs engine >= {want}; you run {VERSION}. Run `git -C {ctx.root} pull` first.")
+    refuse_old_engine(ctx)
     try:
         ensure_repo(ctx, write=False)
         with Lock(ctx):
@@ -1760,6 +1779,7 @@ def cmd_build(ctx, a):
         res = transact(ctx, lambda: [], f"hq: rebuild views ({ctx.agent})", do_snapshot=False)
         print(f"build: {say_push(res) if res != 'nothing' else 'views already current'}")
     else:
+        refuse_old_engine(ctx)
         changed = build(ctx)
         print("rebuilt: " + (", ".join(changed) if changed else "nothing changed"))
 
@@ -2118,6 +2138,7 @@ def cmd_config(ctx, a):
     rows.append(("surfaces", ", ".join(extra), "repo config" if extra else "unset"))
     engine = ctx.repo_config.get("engine") if isinstance(ctx.repo_config.get("engine"), dict) else {}
     rows.append(("engine.source", engine.get("source") or DEFAULT_ENGINE_SOURCE, "repo config" if engine.get("source") else "default"))
+    rows.append(("engine.min", engine_min(ctx), "repo config" if engine_min(ctx) else "unset"))
     for k, v, src in rows:
         print(f"{k:<19} {v or '-'}  ({src})")
 
