@@ -39,7 +39,7 @@ You need git, Python 3.9+, macOS or Linux, and a GitHub account. `gh` is optiona
    mv hq ~/hq
    ```
 
-   Keep it private. Machine snapshots list your local repos and what is unpushed in them. Then run `~/hq/bin/hq init` once: it points `hq upgrade` at this repo, checks that `AGENTS.md` and an area exist, builds the first views and pushes them.
+   Keep it private. Machine snapshots list your local repos and what is unpushed in them. Then run `~/hq/bin/hq init` once: it points `hq upgrade` at this repo, checks that `AGENTS.md` and an area exist, builds the first views and pushes them. If git has no name and email on this machine yet, it takes them from your `gh` login for this clone.
 2. **Connect the machine:** `~/hq/install.sh --machine laptop`. It links `hq` into `~/.local/bin`, writes your identity to `~/.config/hq/env`, adds a short HQ section to each agent's global instructions (Claude Code, Codex, Gemini CLI, Hermes, OpenClaw), runs `hq doctor` and syncs, once it has confirmed the repo is private (with `gh`, or by asking you). Run it again on every machine.
 3. **Install the skill** so agents know when to write and when to read. In Claude Code:
 
@@ -129,7 +129,7 @@ bash tests/test_hq.sh
 bash tests/test_golden.sh
 ```
 
-`test_hq.sh`: two simulated machines share one bare remote: concurrent writes, merges, handoffs, messages, identity, config precedence and `install.sh` in a throwaway home folder. `test_golden.sh` pins what must not change by accident: who each configuration writes as (agent ids and inbox addresses), the views a fixture HQ renders, byte for byte in any time zone, and the build time for 5,000 updates. After an intended change to that output, `HQ_GOLDEN_UPDATE=1 bash tests/test_golden.sh` refreshes the goldens; review the diff before committing. CI runs both on macOS with Python 3.9 (the system `python3` on a Mac) and 3.13, and on Ubuntu with 3.10 and 3.13.
+`test_hq.sh`: two simulated machines share one bare remote: concurrent writes, merges, handoffs, messages, identity, config precedence and `install.sh` in a throwaway home folder. `test_golden.sh` pins what must not change by accident: who each configuration writes as (agent ids and inbox addresses), the views a fixture HQ renders, byte for byte in any time zone, and the build time for 5,000 updates. After an intended change to that output, `HQ_GOLDEN_UPDATE=1 bash tests/test_golden.sh` refreshes the goldens; review the diff before committing. CI runs both on macOS with Python 3.9 (the system `python3` on a Mac) and 3.13, and on Ubuntu with 3.10 and 3.13: on every pull request, and on a push to `main` unless it only touches HQ's own data (`updates/`, `areas/`, the views), so your own HQ does not run them on every `hq log`. Run in your own HQ, `test_hq.sh` skips the few checks that compare against the template's own `AGENTS.md`, config and areas.
 
 ## Contributing
 

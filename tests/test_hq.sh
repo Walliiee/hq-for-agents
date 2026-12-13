@@ -5,13 +5,18 @@ set -u
 PY="${1:-python3}"
 SRC="$(cd "$(dirname "$0")/.." && pwd -P)"
 T="$(mktemp -d "${TMPDIR:-/tmp}/hqtest.XXXXXX")"
-PASS=0; FAIL=0
+PASS=0; FAIL=0; SKIP=0
 ok()   { PASS=$((PASS+1)); echo "  ok   $*"; }
 bad()  { FAIL=$((FAIL+1)); echo "  FAIL $*"; }
 check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+# hq upgrade copies tests/ into every HQ. There AGENTS.md, .hq/config.json and areas/ are the owner's, not the
+# template's, so the few checks that compare against the template's own files only run in the template.
+TEMPLATE=1; [ -n "$(ls "$SRC/updates" 2>/dev/null)" ] && TEMPLATE=0
+tcheck(){ if [ "$TEMPLATE" = 1 ]; then check "$@"; else SKIP=$((SKIP+1)); echo "  skip $1 (template only)"; fi; }
 
 export HQ_CONFIG=/dev/null HQ_GIT_NAME="Test" HQ_GIT_EMAIL="test@example.invalid" HQ_WHO=alex PYTHONDONTWRITEBYTECODE=1
-unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CONFIG_DIR HQ_SURFACE HQ_CLAUDE_ACCOUNTS HQ_SNAPSHOT_SKIP
+# nothing from the shell running the tests may steer them, least of all towards a real HQ
+unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CONFIG_DIR HQ_SURFACE HQ_CLAUDE_ACCOUNTS HQ_SNAPSHOT_SKIP HQ_DIR HQ_MACHINE HQ_REPOS_FILE
 
 # --- fake code repos for snapshots
 mkdir -p "$T/code"
@@ -213,18 +218,30 @@ else:  # the built-in default for a new AGENTS.md equals the template's own sect
     ok = text.startswith(hq.AGENTS_TITLE + "\n") and text.split("<!-- /hq:protocol -->", 1)[1].lstrip("\n") == hq.DEFAULT_AGENTS_OWNER
 sys.exit(0 if ok else 1)
 PY
-check "the default AGENTS.md matches the template's own sections" '"$PY" "$T/initcheck.py" agents "$SRC"'
+tcheck "the default AGENTS.md matches the template's own sections" '"$PY" "$T/initcheck.py" agents "$SRC"'
 out=$(I init -s human 2>&1); echo "$out" | sed 's/^/    /'
-check "hq init sets engine.source and keeps the other keys in order" '"$PY" "$T/initcheck.py" config "$T/F"'
+tcheck "hq init sets engine.source and keeps the other keys in order" '"$PY" "$T/initcheck.py" config "$T/F"'
 check "hq init builds the first views and pushes them" '[[ "$out" == *"pushed to GitHub"* ]] && [ -f "$T/F/now.md" ] && [ -f "$T/F/index.md" ] && [ "$(git -C "$T/F" rev-list --count origin/main..main)" = 0 ] && [ -z "$(git -C "$T/F" status --porcelain)" ]'
 check "hq init takes no machine snapshot" '[ ! -e "$T/F/machines/alex-fresh.json" ]'
-check "hq init keeps the template's AGENTS.md and areas" 'diff -q "$SRC/AGENTS.md" "$T/F/AGENTS.md" >/dev/null && grep -q "^title: Work" "$T/F/areas/work/README.md"'
+tcheck "hq init keeps the template's AGENTS.md and areas" 'diff -q "$SRC/AGENTS.md" "$T/F/AGENTS.md" >/dev/null && grep -q "^title: Work" "$T/F/areas/work/README.md"'
 out=$(I log done personal/first "First update in a new HQ" -m "x" --new -s codex 2>&1); check "a fresh HQ takes its first update" '[[ "$out" == *"pushed to GitHub"* ]]'
 out=$(I context 2>&1); check "context works in a fresh HQ" '[[ "$out" == *"First update in a new HQ"* || "$out" == *"personal/first"* ]]'
 I msg alex-codex@fresh "Hello from init" -m "x" -s claude-code >/dev/null 2>&1
 out=$(I inbox -s codex 2>&1); check "msg and inbox work in a fresh HQ" '[[ "$out" == *"Hello from init"* ]]'
 out=$(I build 2>&1); check "build is idempotent in a fresh HQ" '[[ "$out" == *"nothing changed"* ]]'
 out=$(I init -s human 2>&1); check "a second hq init is refused once updates exist" '[[ "$out" == *"already has updates"* ]]'
+# a machine where git has no identity yet: init takes the one install.sh would pick (the gh login), or says how to set one
+mkdir -p "$T/nohome" "$T/ghbin" "$T/noghbin"
+printf '#!/bin/sh\nexit 1\n' > "$T/noghbin/gh"
+printf '#!/bin/sh\n[ "$1 $2" = "api user" ] && echo "12345 octo Octo Cat" && exit 0\nexit 1\n' > "$T/ghbin/gh"
+chmod +x "$T/noghbin/gh" "$T/ghbin/gh"
+fresh "$T/N"; git -C "$T/N" config --unset user.name; git -C "$T/N" config --unset user.email; headN=$(git -C "$T/N" rev-parse HEAD)
+N() { env -u HQ_GIT_NAME -u HQ_GIT_EMAIL HOME="$T/nohome" XDG_CONFIG_HOME="$T/nohome/.config" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+      PATH="$1:$PATH" HQ_DIR="$T/N" HQ_MACHINE=fresh "$PY" "$T/N/bin/hq" init -s human 2>&1; }
+out=$(N "$T/noghbin")
+check "hq init without a git identity or gh says how to set one and commits nothing" '[[ "$out" == *"git has no identity for HQ commits"*"config user.name"* ]] && [ "$(git -C "$T/N" rev-parse HEAD)" = "$headN" ] && [ -z "$(git -C "$T/N" status --porcelain)" ]'
+out=$(N "$T/ghbin")
+check "hq init without a git identity takes the gh login's" '[[ "$out" == *"committed locally"* ]] && [ "$(git -C "$T/N" log -1 --format="%an <%ae>")" = "Octo <12345+octo@users.noreply.github.com>" ] && [ "$(git -C "$T/N" rev-parse HEAD)" != "$headN" ]'
 # a copy with no AGENTS.md and no areas, and one whose AGENTS.md lacks the protocol block; no remote
 fresh "$T/G"; rm -rf "$T/G/areas" "$T/G/AGENTS.md"; git -C "$T/G" add -A; git -C "$T/G" commit -qm bare
 out=$(HQ_DIR="$T/G" HQ_MACHINE=fresh "$PY" "$T/G/bin/hq" init -s human 2>&1)
@@ -237,7 +254,7 @@ check "hq init refuses to commit unsaved edits to AGENTS.md" '[[ "$out" == *"uns
 git -C "$T/H" checkout -q -- AGENTS.md
 perl -pi -e 's/"surfaces": \{\}/"surfaces": {"my-tool": "Mine"}/' "$T/H/.hq/config.json"
 out=$(HQ_DIR="$T/H" HQ_MACHINE=fresh "$PY" "$T/H/bin/hq" init -s human 2>&1)
-check "hq init refuses to commit unsaved edits to .hq/config.json" '[[ "$out" == *"unsaved edits to .hq/config.json"* ]] && [ "$(git -C "$T/H" rev-parse HEAD)" = "$headH" ] && grep -q "my-tool" "$T/H/.hq/config.json"'
+tcheck "hq init refuses to commit unsaved edits to .hq/config.json" '[[ "$out" == *"unsaved edits to .hq/config.json"* ]] && [ "$(git -C "$T/H" rev-parse HEAD)" = "$headH" ] && grep -q "my-tool" "$T/H/.hq/config.json"'
 git -C "$T/H" checkout -q -- .hq/config.json
 out=$(HQ_DIR="$T/H" HQ_MACHINE=fresh "$PY" "$T/H/bin/hq" init -s human 2>&1)
 check "a missing protocol block is added after the title, owner text kept" 'sed -n 3p "$T/H/AGENTS.md" | grep -q "<!-- hq:protocol -->" && grep -q "^## Read on need, never routinely" "$T/H/AGENTS.md" && grep -q "^Custom owner line.$" "$T/H/AGENTS.md" && [ "$(grep -c "^## Areas" "$T/H/AGENTS.md")" = 1 ]'
@@ -322,7 +339,7 @@ check "a protocol change reaches AGENTS.md" 'blk "$T/A/AGENTS.md" | grep -q "Pro
 mkdir -p "$T/other-repo" && echo "# Another repo's own AGENTS.md" > "$T/other-repo/AGENTS.md"
 out=$(cd "$T/other-repo" && B save "scope on B" AGENTS.md -s codex 2>&1); echo "  $out"
 check "hq save finds HQ's AGENTS.md from a repo that has its own" '[[ "$out" == *"pushed to GitHub"* ]] && grep -q "^# Another repo" "$T/other-repo/AGENTS.md"'
-check "owner edits from both machines merged" 'grep -q "edited on A" "$T/B/AGENTS.md" && grep -q "edited on B" "$T/B/AGENTS.md"'
+tcheck "owner edits from both machines merged" 'grep -q "edited on A" "$T/B/AGENTS.md" && grep -q "edited on B" "$T/B/AGENTS.md"'
 check "the block came back once, from the new protocol" '[ "$(grep -c "^## Read on need, never routinely" "$T/B/AGENTS.md")" = 1 ] && blk "$T/B/AGENTS.md" | grep -q "Protocol marker one."'
 A sync >/dev/null 2>&1
 check "A and B agree on AGENTS.md" 'diff -q "$T/A/AGENTS.md" "$T/B/AGENTS.md" >/dev/null'
@@ -420,7 +437,7 @@ out=$(A upgrade -s claude-code 2>&1); echo "$out" | tail -3 | sed 's/^/    /'
 check "the upgrade lands the newest release" '[ "$(A version)" = "hq 9.9.9" ] && [[ "$out" == *"tests passed"* ]]'
 up=$(git -C "$T/A" log --format=%H --grep "upgrade engine to 9.9.9" -1)
 check "the upgrade commit touches only engine-owned paths" '[ -n "$up" ] && ! git -C "$T/A" show --name-only --format= "$up" | grep -vqE "^(bin/hq|install.sh|engine/|tests/|skills/hq/|\.claude-plugin/|\.github/workflows/test.yml|\.gitattributes|system/(compile|connect|gbrain|how-hq-works|lint|mailbox|surfaces)\.md|\.hq/engine-files)"'
-check "owner text is untouched" 'grep -q "edited on A" "$T/A/AGENTS.md" && grep -q "Intro line." "$T/A/areas/work/README.md"'
+tcheck "owner text is untouched" 'grep -q "edited on A" "$T/A/AGENTS.md" && grep -q "Intro line." "$T/A/areas/work/README.md"'
 check "unsaved edits elsewhere stay unsaved" 'grep -q "unsaved on A" "$T/A/areas/work/app.md" && git -C "$T/A" status --porcelain | grep -q "areas/work/app.md"'
 check "the new engine rebuilt AGENTS.md and pushed" 'blk "$T/A/AGENTS.md" | grep -q "Protocol marker two." && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'
 B sync >/dev/null 2>&1
@@ -456,8 +473,25 @@ check "a minimum raised by the pull stops the rebuild and the push" '[[ "$out" =
 ( cd "$T/B" && git revert --no-edit HEAD >/dev/null && git push -q origin main )
 git -C "$T/A" pull -q --rebase origin main  # what the refusal tells the owner to run
 out=$(A sync 2>&1); check "the held-back update goes up once the minimum allows this engine" 'git -C "$T/A" ls-tree -r --name-only origin/main updates | grep -q logged-as-the-minimum-rose && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'
+# a read pulls too: when that pull brings a new engine, the same read runs again on it
+B sync >/dev/null 2>&1
+( cd "$T/B" && perl -pi -e 's/^VERSION = ".*"$/VERSION = "9.9.11"/; s/Recent updates \(newest first\):/Recent updates (engine 9.9.11, newest first):/' bin/hq \
+  && git add bin/hq && git commit -qm "engine 9.9.11" && git push -q origin main )
+out=$(A context work/app -s cursor 2>&1)
+check "a read that pulls a newer engine prints with it, once" '[ "$(A version)" = "hq 9.9.11" ] && [ "$(echo "$out" | grep -c "Recent updates (engine 9.9.11, newest first):")" = 1 ] && [ "$(echo "$out" | grep -c "^HQ · ")" = 1 ]'
+out=$(A context work/app -s cursor 2>&1); check "the next read is an ordinary one" '[ "$(echo "$out" | grep -c "Recent updates (engine 9.9.11, newest first):")" = 1 ]'
+# B's newer engine lands between A's pull and A's push: the rejected push pulls it, and the new engine finishes the job
+B sync >/dev/null 2>&1
+( cd "$T/B" && perl -pi -e 's/^VERSION = ".*"$/VERSION = "9.9.12"/; s/\(engine 9\.9\.10\) across/(engine 9.9.12) across/' bin/hq \
+  && git add bin/hq && git commit -qm "engine 9.9.12" )
+printf '#!/bin/sh\n[ -e "%s/raced" ] && exit 0\ntouch "%s/raced"\nenv -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "%s/B" push -q origin main\n' "$T" "$T" "$T" > "$T/A/.git/hooks/pre-push"
+chmod +x "$T/A/.git/hooks/pre-push"
+out=$(A log done work/app "Logged as a newer engine raced the push" -m x -s cursor 2>&1); echo "$out" | sed 's/^/    /'
+rm -f "$T/A/.git/hooks/pre-push"
+check "a push rejected by a newer engine hands over to it" '[ -e "$T/raced" ] && [[ "$out" == *"newer hq engine"* ]] && [ "$(A version)" = "hq 9.9.12" ]'
+check "the views after the race come from the new engine and are pushed" 'grep -q "The meta view (engine 9.9.12)" "$T/A/now.md" && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ] && git -C "$T/A" show origin/main:now.md | grep -q "engine 9.9.12" && git -C "$T/A" ls-tree -r --name-only origin/main updates | grep -q logged-as-a-newer-engine-raced-the-push'
 unset GIT_ALLOW_PROTOCOL
 
 echo
-echo "PASS $PASS  FAIL $FAIL   (sandbox: $T)"
+echo "PASS $PASS  FAIL $FAIL$([ "$SKIP" -gt 0 ] && echo "  SKIP $SKIP")   (sandbox: $T)"
 [ "$FAIL" -eq 0 ]

@@ -31,7 +31,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 
 TYPES = ("progress", "done", "decision", "blocker", "handoff", "learning", "idea")
 STATUSES = ("active", "waiting", "paused", "done", "idea", "dropped")
@@ -1786,13 +1786,26 @@ def cmd_build(ctx, a):
 
 
 def best_effort_pull(ctx):
+    """Pull before a read. If that pull replaces bin/hq, run the same command again on the new engine, so
+    what is printed never comes from code older than the files it reads."""
+    if os.environ.pop("HQ_JUST_PULLED", ""):  # the engine that pulled handed this command over
+        return "ok"
+    before = engine_bytes(ctx)
     try:
         ensure_repo(ctx, write=False)
         with Lock(ctx, wait=3):
             ensure_repo(ctx)
-            return pull(ctx, timeout=12)
+            pulled = pull(ctx, timeout=12)
     except (NotWritable, SystemExit):
         return "skipped"
+    argv = getattr(ctx, "argv", None)
+    if pulled == "ok" and argv and before is not None and engine_bytes(ctx) not in (None, before):
+        os.environ["HQ_DIR"] = str(ctx.root)
+        os.environ["HQ_JUST_PULLED"] = "1"
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable, str(ctx.root / "bin" / "hq"), *argv])
+    return pulled
 
 
 def print_project(D, p, brief=False, ctx=None):
@@ -2277,6 +2290,32 @@ DEFAULT_AGENTS_OWNER = (
 )
 
 
+def github_identity():
+    """The first name and no-reply address of the `gh` login, the identity install.sh picks; ("", "") without gh."""
+    r = run(["gh", "api", "user", "--jq", r'"\(.id) \(.login) \(.name // .login)"'], timeout=20)
+    parts = (r.stdout or "").strip().split(" ", 2) if r.returncode == 0 else []
+    if len(parts) < 3 or not parts[0].isdigit():
+        return "", ""
+    return parts[2].split(" ")[0], f"{parts[0]}+{parts[1]}@users.noreply.github.com"
+
+
+def init_commit_identity(ctx):
+    """hq init runs before install.sh, which is what normally gives HQ commits an identity. On a machine
+    where git has none, take the one install.sh would pick and set it for this clone only."""
+    if ctx.git_name and ctx.git_email:
+        return ""
+    if git(ctx, "config", "user.name").stdout.strip() and git(ctx, "config", "user.email").stdout.strip():
+        return ""
+    name, email = github_identity()
+    if not email:
+        die("git has no identity for HQ commits on this machine, and `gh` is not logged in to take one from. "
+            f"Set one for this clone, then run hq init again:\n  git -C {ctx.root} config user.name '<name>' && "
+            f"git -C {ctx.root} config user.email '<email>'")
+    git(ctx, "config", "--local", "user.name", name, check=True)
+    git(ctx, "config", "--local", "user.email", email, check=True)
+    return f"HQ commits from this clone are signed {name} <{email}> (your GitHub login; install.sh keeps it)"
+
+
 def cmd_init(ctx, a):
     """Prepare a fresh copy of the template: engine source, AGENTS.md with its protocol block, one area, first views."""
     require_surface(ctx)
@@ -2295,6 +2334,7 @@ def cmd_init(ctx, a):
             die(f"{cfg_path} must hold a JSON object; fix it, then run hq init again")
     if "engine" in cfg and not isinstance(cfg["engine"], dict):
         die(f'"engine" in {cfg_path} must be an object, for example {{"source": "{DEFAULT_ENGINE_SOURCE}"}}')
+    identity = init_commit_identity(ctx)
     done = []
 
     def mutate():
@@ -2341,7 +2381,7 @@ def cmd_init(ctx, a):
 
     # no machine snapshot: install.sh takes the first one, once it knows the repo is private
     res = transact(ctx, mutate, f"hq: init ({ctx.agent})", do_snapshot=False)
-    for line in done or ["engine source, AGENTS.md and areas were already in place"]:
+    for line in ([identity] if identity else []) + (done or ["engine source, AGENTS.md and areas were already in place"]):
         print(f"init: {line}")
     print(f"init: first views built; {say_push(res) if res != 'nothing' else 'nothing new to push'}")
     print(f"next: {ctx.root}/install.sh --machine <short name> on each machine, then make it yours: the Areas table "
@@ -2681,6 +2721,7 @@ def main(argv=None):
         die(f"unknown command '{argv[0]}'" + (f"; did you mean `hq {hint[0]}`?" if hint else "; see `hq help`"))
     a = ap.parse_args(argv)
     ctx = Ctx(surface=getattr(a, "surface", None))
+    ctx.argv = list(argv)
     if a.cmd == "path":
         print(ctx.root)
         return
