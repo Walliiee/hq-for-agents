@@ -15,6 +15,21 @@ Thanks for helping. HQ stays small on purpose: one Python file with no dependenc
 - A server, database, web UI or hosted service.
 - Packages (PyPI, Homebrew) and third-party Python dependencies.
 
+<!-- workflow:start -->
+## How work moves here
+
+Stamped from one source that the maintainer keeps; an edit made here is overwritten.
+
+1. Start by reading this file, then the open pull requests and issues. The state of the work is there.
+2. A feature or bug worth a spec gets an issue: objective, requirements, done when.
+3. One change, one branch, one writer; others review. Name the branch `<tool>/<issue>-<work>`, as in `codex/400-treehouse`.
+4. Local work happens in a worktree; a cloud task uses its own checkout. Remove the worktree when the pull request merges.
+5. Open a draft pull request at the first pushed commit. Keep its description current: done, remaining, decisions, tested, next.
+6. Stopping or switching machine: push, update the pull request, then one `hq log handoff` where `hq` is installed.
+7. The builder never reviews its own work. Claude builds and Codex reviews, or the reverse, against the issue.
+8. Merge at a head with green checks and a clean review. Never push to `main`. In this repo the maintainer merges.
+<!-- workflow:end -->
+
 ## Before a pull request
 
 - Run `bash tests/test_hq.sh` and `bash tests/test_golden.sh` (and both with `python3.9` if you have it): every check passes. CI runs both on macOS with Python 3.9 (the system `python3` on a Mac) and 3.13, and on Ubuntu with 3.10 and 3.13.
