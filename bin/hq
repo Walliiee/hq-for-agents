@@ -31,7 +31,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 
 TYPES = ("progress", "done", "decision", "blocker", "handoff", "learning", "idea")
 STATUSES = ("active", "waiting", "paused", "done", "idea", "dropped")
@@ -2472,6 +2472,12 @@ def engine_changes(cand, root, paths):
     return sorted(changed)
 
 
+def claimed_owner_paths(ctx, new_paths, live_paths):
+    """Paths a new engine lists as its own that this HQ already holds as the owner's files."""
+    known = {p.rstrip("/") for p in live_paths} | {p.rstrip("/") for p in BUILTIN_ENGINE_PATHS}
+    return [p for p in new_paths if p.rstrip("/") not in known and (ctx.root / p.rstrip("/")).exists()]
+
+
 def cmd_upgrade(ctx, a):
     """Take a newer engine release: fetch it, test it in isolation, then replace only the engine-owned files."""
     require_surface(ctx)
@@ -2494,8 +2500,7 @@ def cmd_upgrade(ctx, a):
             die(f"{source} at {ref or 'its default branch'} is not an HQ engine (no bin/hq VERSION or {ENGINE_FILES})")
         new_version = m.group(1)
         new_paths = engine_paths(cand)
-        known = {p.rstrip("/") for p in live_paths} | {p.rstrip("/") for p in BUILTIN_ENGINE_PATHS}
-        claimed = [p for p in new_paths if p.rstrip("/") not in known and (ctx.root / p.rstrip("/")).exists()]
+        claimed = claimed_owner_paths(ctx, new_paths, live_paths)
         if claimed:
             die(f"the new engine claims {', '.join(claimed)}, which this HQ already has as its own files; nothing was changed")
         links = unsafe_links(cand, ctx.root, new_paths)
@@ -2539,6 +2544,11 @@ def cmd_upgrade(ctx, a):
                 pulled = pull(ctx)
                 if pulled.startswith(("conflict:", "error:")):
                     die(f"cannot bring this HQ up to date first ({pulled}); nothing was changed. Run hq sync.")
+                # the pull may have brought a file another machine saved at a path the new engine claims
+                claimed = claimed_owner_paths(ctx, new_paths, engine_paths(ctx.root))
+                if claimed:
+                    die(f"the new engine claims {', '.join(claimed)}, which arrived with the pull as this HQ's own "
+                        "files; no engine file was changed")
                 touched = [p.rstrip("/") for p in new_paths] + [ENGINE_FILES]
                 links = unsafe_links(cand, ctx.root, new_paths)
                 if links:

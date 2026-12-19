@@ -402,6 +402,7 @@ E="$T/engine-src"; mkdir -p "$E"
   && git checkout -qb broken && printf '#!/bin/bash\necho "candidate tests broke"; exit 1\n' > tests/test_hq.sh && git commit -qam broken \
   && git checkout -qb claims-owner main && echo "areas/" >> .hq/engine-files && git commit -qam claims-owner \
   && git checkout -qb claims-snippet main && echo "system/snippet.md" >> .hq/engine-files && git commit -qam claims-snippet \
+  && git checkout -qb claims-new main && echo "system/my-new-page.md" >> .hq/engine-files && echo "The engine's page." > system/my-new-page.md && git add -A && git commit -qm claims-new \
   && git checkout -qb ships-link main && ln -s /etc/hosts engine/hosts && git add engine/hosts && git commit -qm ships-link \
   && git checkout -q main )
 export GIT_ALLOW_PROTOCOL=file  # the upgrade must only ever reach the fake source, never the network
@@ -426,6 +427,10 @@ PY
 check "the built-in engine paths match .hq/engine-files" '"$PY" "$T/builtin.py" "$SRC"'
 out=$(A upgrade --ref claims-owner -s claude-code 2>&1); check "a release claiming owner data is refused" '[[ "$out" == *"areas/, which belongs to the owner"* ]] && [ -z "$(git -C "$T/A" status --porcelain)" ]'
 out=$(A upgrade --ref claims-snippet -s claude-code 2>&1); check "a release claiming an existing owner file is refused" '[[ "$out" == *"claims system/snippet.md"* ]] && [ -z "$(git -C "$T/A" status --porcelain)" ]'
+# B saves its own page at a path the release claims; A has not pulled it when its upgrade starts
+B sync >/dev/null 2>&1; echo "B's own page." > "$T/B/system/my-new-page.md"; B save "a page of our own" system/my-new-page.md -s codex >/dev/null 2>&1
+out=$(A upgrade --ref claims-new -s claude-code 2>&1); echo "$out" | tail -1 | sed 's/^/    /'
+check "an owner file that arrives with the upgrade's own pull is not overwritten" '[[ "$out" == *"claims system/my-new-page.md"*"arrived with the pull"* ]] && grep -q "B.s own page" "$T/A/system/my-new-page.md" && [ -z "$(git -C "$T/A" status --porcelain)" ] && ! grep -q my-new-page "$T/A/.hq/engine-files"'
 out=$(A upgrade --ref ships-link -s claude-code 2>&1); check "a release shipping a symbolic link is refused" '[[ "$out" == *"symbolic links"* ]] && [ -z "$(git -C "$T/A" status --porcelain)" ] && [ ! -e "$T/A/engine/hosts" ]'
 mkdir -p "$T/outside" && ln -s "$T/outside" "$T/A/skills" && git -C "$T/A" add skills && git -C "$T/A" commit -qm "a symlink in the HQ"
 out=$(A upgrade -s claude-code 2>&1); check "an upgrade never writes through a symbolic link in the HQ" '[[ "$out" == *"symbolic links"* ]] && [ -z "$(ls -A "$T/outside")" ]'
