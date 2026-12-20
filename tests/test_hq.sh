@@ -392,11 +392,14 @@ check "doctor accepts an imported section and someone's own" '[[ "$out" == *"ok 
 check "doctor names a link without the section, without failing on it" '[[ "$out" == *"--   Codex: ~/.codex/AGENTS.md is a link to"* && "$out" != *"FIX  Codex"* ]]'
 mv "$H/.claude/CLAUDE.md" "$T/claude.md"; echo "# My rules" > "$H/.claude/CLAUDE.md"; out=$(doc)
 check "doctor still fails when the section is missing, or the imported file lacks it" '[[ "$out" == *"FIX  Claude Code (~/.claude) knows about HQ"* && "$out" == *"FIX  Claude Code (~/.claude-work) knows about HQ"* ]]'
-printf '%s\n' '```' "@$T/claude.md" '```' 'and `@'"$T/claude.md"'` in code' > "$H/.claude/CLAUDE.md"; out=$(doc)
+printf '%s\n' '```' "@$T/claude.md" '```' 'and `@'"$T/claude.md"'` or `see @'"$T/claude.md"' there` in code' > "$H/.claude/CLAUDE.md"; out=$(doc)
 check "an @path inside code is not an import" '[[ "$out" == *"FIX  Claude Code (~/.claude) knows about HQ"* ]]'
+cp "$T/claude.md" "$T/my rules.md"; printf '%s\n' "a \`stray backtick" "@$T/my\\ rules.md" > "$H/.claude/CLAUDE.md"; out=$(doc)
+check "an import with an escaped space is followed" '[[ "$out" == *"ok   Claude Code (~/.claude) knows about HQ"* ]]'
 mv "$T/claude.md" "$H/.claude/CLAUDE.md"
+printf '@~/.claude/CLAUDE.md\n\n\n' > "$H/.claude-work/CLAUDE.md"; cp "$H/.claude-work/CLAUDE.md" "$T/.claude-work_CLAUDE.md.before"
 inst --uninstall
-check "--uninstall removes only what install.sh wrote" '[ "$(cat "$H/.claude/CLAUDE.md")" = "# My rules" ] && same .hermes/SOUL.md && [ -L "$H/.gemini/GEMINI.md" ] && ! grep -q "hq:begin" "$T/shared/GEMINI.md"'
+check "--uninstall removes only what install.sh wrote" '[ "$(cat "$H/.claude/CLAUDE.md")" = "# My rules" ] && same .hermes/SOUL.md && same .claude-work/CLAUDE.md && [ -L "$H/.gemini/GEMINI.md" ] && ! grep -q "hq:begin" "$T/shared/GEMINI.md"'
 
 echo "== install.sh syncs only to a remote it knows is private"
 check "a remote on this machine counts as private: the first sync ran" '[ -f "$T/A/machines/alex-box.json" ]'

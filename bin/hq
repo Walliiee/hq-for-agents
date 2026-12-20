@@ -2178,13 +2178,13 @@ def public_remote(remote):
 
 
 SECTION_RE = re.compile(r"<!-- hq:begin([^\n]*)-->.*?<!-- hq:end -->", re.S)
-IMPORT_RE = re.compile(r"(?<!\S)@([^\s`]+)")  # Claude Code's @path import; `@path` in code is not one
-FENCE_RE = re.compile(r"^(```|~~~).*?^\1", re.S | re.M)
+IMPORT_RE = re.compile(r"(?<!\S)@((?:\\.|[^\s\\])+)")  # Claude Code's @path import; a space in it is written "\ "
+CODE_RE = re.compile(r"^(```|~~~)(?s:.*?)^\1|(`+)[^\n]*?\2", re.M)  # an @path in a code block or span is no import
 
 
 def imports_section(path, text, seen):
-    for ref in IMPORT_RE.findall(FENCE_RE.sub("", text)):
-        target = os.path.realpath(path.parent / os.path.expanduser(ref))
+    for ref in IMPORT_RE.findall(CODE_RE.sub("", text)):
+        target = os.path.realpath(path.parent / os.path.expanduser(re.sub(r"\\(.)", r"\1", ref)))
         if target in seen:
             continue
         seen.add(target)

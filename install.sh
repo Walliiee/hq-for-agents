@@ -52,6 +52,8 @@ m = re.search(r"<!-- snippet:start -->\n(.*?)\n<!-- snippet:end -->", src, re.S)
 snippet = m.group(1).strip() if m else ""
 old = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
 pat = re.compile(r"\n*<!-- hq:begin \(managed by[^\n]*-->.*?<!-- hq:end -->\n?", re.S)
+if mode == "remove" and not pat.search(old):
+    sys.exit(3)  # nothing of ours in it: not even its blank lines change
 stripped = pat.sub("\n", old).rstrip("\n")
 if mode == "remove":
     new = (stripped + "\n") if stripped else ""
