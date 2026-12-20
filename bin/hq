@@ -2179,21 +2179,29 @@ def public_remote(remote):
 
 SECTION_RE = re.compile(r"<!-- hq:begin([^\n]*)-->.*?<!-- hq:end -->", re.S)
 IMPORT_RE = re.compile(r"(?<!\S)@((?:\\.|[^\s\\])+)")  # Claude Code's @path import; a space in it is written "\ "
-CODE_RE = re.compile(r"^[ \t]*(```|~~~)(?s:.*?)^[ \t]*\1|(`+)[^\n]*?\2", re.M)  # an @path in a code block or span is no import
+# what Claude Code does not read imports from: code blocks, code spans, HTML comments
+NOT_IMPORT_RE = re.compile(r"^[ \t]*(```|~~~)(?s:.*?)^[ \t]*\1|(`+)[^\n]*?\2|<!--(?s:.*?)-->", re.M)
+IMPORT_HOPS = 4  # Claude Code follows imports this deep
 
 
-def imports_section(path, text, seen):
-    for ref in IMPORT_RE.findall(CODE_RE.sub("", text)):
-        target = os.path.realpath(path.parent / os.path.expanduser(re.sub(r"\\(.)", r"\1", ref)))
-        if target in seen:
-            continue
-        seen.add(target)
-        try:
-            t = read(target)
-        except (OSError, ValueError):  # an address, a handle, a folder, not text
-            continue
-        if SECTION_RE.search(t) or imports_section(Path(target), t, seen):
-            return True
+def imports_section(path, text):
+    level, seen = [(path, text)], {os.path.realpath(path)}
+    for _ in range(IMPORT_HOPS):
+        found = []
+        for file, t in level:
+            for ref in IMPORT_RE.findall(NOT_IMPORT_RE.sub("", t)):
+                target = os.path.realpath(file.parent / os.path.expanduser(re.sub(r"\\(.)", r"\1", ref)))
+                if target in seen:
+                    continue
+                seen.add(target)
+                try:
+                    imported = read(target)
+                except (OSError, ValueError):  # an address, a handle, a folder, not text
+                    continue
+                if SECTION_RE.search(imported):
+                    return True
+                found.append((Path(target), imported))
+        level = found
     return False
 
 
@@ -2211,7 +2219,7 @@ def hq_section(path):
         return "managed"
     if marks:
         return "own"
-    if path.name == "CLAUDE.md" and imports_section(path, text, {os.path.realpath(path)}):
+    if path.name == "CLAUDE.md" and imports_section(path, text):
         return "import"
     return "link" if path.is_symlink() else "none"
 

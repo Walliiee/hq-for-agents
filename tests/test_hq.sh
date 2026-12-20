@@ -392,10 +392,13 @@ check "doctor accepts an imported section and someone's own" '[[ "$out" == *"ok 
 check "doctor names a link without the section, without failing on it" '[[ "$out" == *"--   Codex: ~/.codex/AGENTS.md is a link to"* && "$out" != *"FIX  Codex"* ]]'
 mv "$H/.claude/CLAUDE.md" "$T/claude.md"; echo "# My rules" > "$H/.claude/CLAUDE.md"; out=$(doc)
 check "doctor still fails when the section is missing, or the imported file lacks it" '[[ "$out" == *"FIX  Claude Code (~/.claude) knows about HQ"* && "$out" == *"FIX  Claude Code (~/.claude-work) knows about HQ"* ]]'
-printf '%s\n' '```' "@$T/claude.md" '```' '- in a list:' '  ```' "  @$T/claude.md" '  ```' 'and `@'"$T/claude.md"'` or `see @'"$T/claude.md"' there` in code' > "$H/.claude/CLAUDE.md"; out=$(doc)
-check "an @path inside code is not an import" '[[ "$out" == *"FIX  Claude Code (~/.claude) knows about HQ"* ]]'
+printf '%s\n' '```' "@$T/claude.md" '```' '- in a list:' '  ```' "  @$T/claude.md" '  ```' 'and `@'"$T/claude.md"'` or `see @'"$T/claude.md"' there` in code' "<!-- off for now: @$T/claude.md -->" > "$H/.claude/CLAUDE.md"; out=$(doc)
+check "an @path inside code or a comment is not an import" '[[ "$out" == *"FIX  Claude Code (~/.claude) knows about HQ"* ]]'
 cp "$T/claude.md" "$T/my rules.md"; printf '%s\n' "a \`stray backtick" "@$T/my\\ rules.md" > "$H/.claude/CLAUDE.md"; out=$(doc)
 check "an import with an escaped space is followed" '[[ "$out" == *"ok   Claude Code (~/.claude) knows about HQ"* ]]'
+for n in 1 2 3; do echo "@hop$((n+1)).md" > "$T/hop$n.md"; done; cp "$T/claude.md" "$T/hop4.md"; cp "$T/claude.md" "$T/hop5.md"
+echo "@$T/hop1.md" > "$H/.claude/CLAUDE.md"; out=$(doc); echo "@hop5.md" > "$T/hop4.md"; out2=$(doc)
+check "imports count up to four hops deep, as in Claude Code" '[[ "$out" == *"ok   Claude Code (~/.claude) knows about HQ"* && "$out2" == *"FIX  Claude Code (~/.claude) knows about HQ"* ]]'
 mv "$T/claude.md" "$H/.claude/CLAUDE.md"
 printf '@~/.claude/CLAUDE.md\n\n\n' > "$H/.claude-work/CLAUDE.md"; cp "$H/.claude-work/CLAUDE.md" "$T/.claude-work_CLAUDE.md.before"
 inst --uninstall
