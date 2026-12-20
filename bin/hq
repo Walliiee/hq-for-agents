@@ -2179,7 +2179,7 @@ def public_remote(remote):
 
 SECTION_RE = re.compile(r"<!-- hq:begin([^\n]*)-->.*?<!-- hq:end -->", re.S)
 IMPORT_RE = re.compile(r"(?<!\S)@((?:\\.|[^\s\\])+)")  # Claude Code's @path import; a space in it is written "\ "
-CODE_RE = re.compile(r"^(```|~~~)(?s:.*?)^\1|(`+)[^\n]*?\2", re.M)  # an @path in a code block or span is no import
+CODE_RE = re.compile(r"^[ \t]*(```|~~~)(?s:.*?)^[ \t]*\1|(`+)[^\n]*?\2", re.M)  # an @path in a code block or span is no import
 
 
 def imports_section(path, text, seen):
