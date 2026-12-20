@@ -368,6 +368,42 @@ check "a git name with both kinds of quotes survives install.sh" '[ "$rc" = 0 ] 
 inst --uninstall
 check "--uninstall removes the HQ section and the link" '! grep -q "hq:begin" "$H/.codex/AGENTS.md" 2>/dev/null && [ ! -e "$H/.local/bin/hq" ]'
 
+echo "== install.sh leaves instruction files that are not its own alone"
+H="$T/ihome2"; mkdir -p "$H/.claude" "$H/.claude-work" "$H/.claude-rel" "$H/.codex" "$H/.gemini" "$H/.hermes" "$T/shared"
+for d in .claude .claude-work .claude-rel; do echo '{}' > "$H/$d/settings.json"; done
+echo "# My rules" > "$H/.claude/CLAUDE.md"
+echo "@~/.claude/CLAUDE.md" > "$H/.claude-work/CLAUDE.md"                                    # gets the section through an import
+printf 'Mail me@example.invalid\n\n@../.claude-work/CLAUDE.md\n' > "$H/.claude-rel/CLAUDE.md" # and through an import of an import
+echo "# Rules other agents share" > "$T/shared/AGENTS.md"; ln -s "$T/shared/AGENTS.md" "$H/.codex/AGENTS.md"
+printf '%s\n' "<!-- hq:begin (managed by HQ's install.sh; an older text) -->" "old text" "<!-- hq:end -->" > "$T/shared/GEMINI.md"
+ln -s "$T/shared/GEMINI.md" "$H/.gemini/GEMINI.md"                                           # a link an earlier install wrote through
+printf '%s\n' "# Soul" "" "<!-- hq:begin -->" "HQ in my own words" "<!-- hq:end -->" "" "## After it" > "$H/.hermes/SOUL.md"
+for f in .claude-work/CLAUDE.md .claude-rel/CLAUDE.md .hermes/SOUL.md; do cp "$H/$f" "$T/$(echo "$f" | tr / _).before"; done
+same() { cmp -s "$H/$1" "$T/$(echo "$1" | tr / _).before"; }
+doc() { HOME="$H" HQ_CONFIG="$H/.config/hq/env" PATH="$H/.local/bin:$PATH" "$PY" "$T/A/bin/hq" doctor 2>&1; }
+inst; rc=$?
+check "install.sh runs next to files that are not its own" '[ "$rc" = 0 ] && grep -q "hq:begin (managed by" "$H/.claude/CLAUDE.md"'
+check "a linked instruction file is not written through, and install.sh says so" '[ -L "$H/.codex/AGENTS.md" ] && [ "$(cat "$T/shared/AGENTS.md")" = "# Rules other agents share" ] && grep -q "left .*/.codex/AGENTS.md alone: it is a link to" "$T/install.out"'
+check "a section install.sh wrote through a link earlier is still updated" '[ -L "$H/.gemini/GEMINI.md" ] && grep -q "progress store" "$T/shared/GEMINI.md" && ! grep -q "old text" "$T/shared/GEMINI.md"'
+check "an HQ section someone else wrote stays exactly as it is" 'same .hermes/SOUL.md'
+check "a CLAUDE.md that imports the section does not get it twice" 'same .claude-work/CLAUDE.md && same .claude-rel/CLAUDE.md'
+out=$(doc)
+check "doctor accepts an imported section and someone's own" '[[ "$out" == *"ok   Claude Code (~/.claude-work) knows about HQ"* && "$out" == *"ok   Claude Code (~/.claude-rel) knows about HQ"* && "$out" == *"ok   Hermes knows about HQ"* ]]'
+check "doctor names a link without the section, without failing on it" '[[ "$out" == *"--   Codex: ~/.codex/AGENTS.md is a link to"* && "$out" != *"FIX  Codex"* ]]'
+mv "$H/.claude/CLAUDE.md" "$T/claude.md"; echo "# My rules" > "$H/.claude/CLAUDE.md"; out=$(doc)
+check "doctor still fails when the section is missing, or the imported file lacks it" '[[ "$out" == *"FIX  Claude Code (~/.claude) knows about HQ"* && "$out" == *"FIX  Claude Code (~/.claude-work) knows about HQ"* ]]'
+printf '%s\n' '```' "@$T/claude.md" '```' '- in a list:' '  ```' "  @$T/claude.md" '  ```' 'and `@'"$T/claude.md"'` or `see @'"$T/claude.md"' there` in code' "<!-- off for now: @$T/claude.md -->" > "$H/.claude/CLAUDE.md"; out=$(doc)
+check "an @path inside code or a comment is not an import" '[[ "$out" == *"FIX  Claude Code (~/.claude) knows about HQ"* ]]'
+cp "$T/claude.md" "$T/my rules.md"; printf '%s\n' "a \`stray backtick" "@$T/my\\ rules.md" > "$H/.claude/CLAUDE.md"; out=$(doc)
+check "an import with an escaped space is followed" '[[ "$out" == *"ok   Claude Code (~/.claude) knows about HQ"* ]]'
+for n in 1 2 3; do echo "@hop$((n+1)).md" > "$T/hop$n.md"; done; cp "$T/claude.md" "$T/hop4.md"; cp "$T/claude.md" "$T/hop5.md"
+echo "@$T/hop1.md" > "$H/.claude/CLAUDE.md"; out=$(doc); echo "@hop5.md" > "$T/hop4.md"; out2=$(doc)
+check "imports count up to four hops deep, as in Claude Code" '[[ "$out" == *"ok   Claude Code (~/.claude) knows about HQ"* && "$out2" == *"FIX  Claude Code (~/.claude) knows about HQ"* ]]'
+mv "$T/claude.md" "$H/.claude/CLAUDE.md"
+printf '@~/.claude/CLAUDE.md\n\n\n' > "$H/.claude-work/CLAUDE.md"; cp "$H/.claude-work/CLAUDE.md" "$T/.claude-work_CLAUDE.md.before"
+inst --uninstall
+check "--uninstall removes only what install.sh wrote" '[ "$(cat "$H/.claude/CLAUDE.md")" = "# My rules" ] && same .hermes/SOUL.md && same .claude-work/CLAUDE.md && [ -L "$H/.gemini/GEMINI.md" ] && ! grep -q "hq:begin" "$T/shared/GEMINI.md"'
+
 echo "== install.sh syncs only to a remote it knows is private"
 check "a remote on this machine counts as private: the first sync ran" '[ -f "$T/A/machines/alex-box.json" ]'
 # fakes: launchctl only records (a real one would load a job for the user running the tests), and gh

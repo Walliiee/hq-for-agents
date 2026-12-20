@@ -31,7 +31,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "2.2.2"
+VERSION = "2.2.3"
 
 TYPES = ("progress", "done", "decision", "blocker", "handoff", "learning", "idea")
 STATUSES = ("active", "waiting", "paused", "done", "idea", "dropped")
@@ -2177,6 +2177,57 @@ def public_remote(remote):
     return r.stdout.strip().upper() if r.returncode == 0 else ""
 
 
+SECTION_RE = re.compile(r"<!-- hq:begin([^\n]*)-->.*?<!-- hq:end -->", re.S)
+IMPORT_RE = re.compile(r"(?<!\S)@((?:\\.|[^\s\\])+)")  # Claude Code's @path import; a space in it is written "\ "
+# what Claude Code does not read imports from: code blocks, code spans, HTML comments
+NOT_IMPORT_RE = re.compile(r"^[ \t]*(```|~~~)(?s:.*?)^[ \t]*\1|(`+)[^\n]*?\2|<!--(?s:.*?)-->", re.M)
+IMPORT_HOPS = 4  # Claude Code follows imports this deep
+
+
+def imports_section(path, text):
+    level, seen = [(path, text)], {os.path.realpath(path)}
+    for _ in range(IMPORT_HOPS):
+        found = []
+        for file, t in level:
+            for ref in IMPORT_RE.findall(NOT_IMPORT_RE.sub("", t)):
+                target = os.path.realpath(file.parent / os.path.expanduser(re.sub(r"\\(.)", r"\1", ref)))
+                if target in seen:
+                    continue
+                seen.add(target)
+                try:
+                    imported = read(target)
+                except (OSError, ValueError):  # an address, a handle, a folder, not text
+                    continue
+                if SECTION_RE.search(imported):
+                    return True
+                found.append((Path(target), imported))
+        level = found
+    return False
+
+
+def hq_section(path):
+    """How an agent's instruction file gets its HQ section, for `hq doctor` and install.sh:
+    managed (install.sh wrote it) | own (someone else did) | import (a CLAUDE.md that @imports a file with one)
+    | link (none, and the file is a symlink, so writing here would change another file) | none"""
+    path = Path(path)
+    try:
+        text = read(path)
+    except (OSError, ValueError):
+        text = ""
+    marks = [m.group(1).strip() for m in SECTION_RE.finditer(text)]
+    if any(m.startswith("(managed by") for m in marks):
+        return "managed"
+    if marks:
+        return "own"
+    if path.name == "CLAUDE.md" and imports_section(path, text):
+        return "import"
+    return "link" if path.is_symlink() else "none"
+
+
+def cmd_section(ctx, a):
+    print(hq_section(a.file))
+
+
 def cmd_doctor(ctx, a):
     ok = True
 
@@ -2214,8 +2265,13 @@ def cmd_doctor(ctx, a):
     line(not in_rebase(ctx), "no rebase in progress", f"cd {ctx.root} && git status")
     line(ctx.repos_file.exists(), f"repo list for snapshots ({ctx.repos_file})", "hq snapshot --discover")
 
-    def knows(f):
-        return f.exists() and "hq:begin" in read(f)
+    def knows(f, label):
+        state = hq_section(f)
+        if state == "link":  # informational: install.sh will not write through it
+            print(f"--   {label}: {tilde(f)} is a link to {tilde(os.path.realpath(f))}, which has no HQ section"
+                  " (to add one, paste it from system/snippet.md)")
+        else:
+            line(state != "none", f"{label} knows about HQ ({tilde(f)})", "rerun ~/hq/install.sh")
 
     def has_skill(*bases):
         """The hq skill (skills/hq in this repo): linked into a skills folder, or inside an installed plugin."""
@@ -2231,14 +2287,14 @@ def cmd_doctor(ctx, a):
                    and ((d / "settings.json").exists() or (d / "projects").is_dir() or (d / ".claude.json").exists())]
     for d in claude_dirs:
         s = claude_surface(d, ctx.claude_accounts)
-        line(knows(d / "CLAUDE.md"), f"Claude Code ({tilde(d)}) knows about HQ ({tilde(d / 'CLAUDE.md')})", "rerun ~/hq/install.sh")
+        knows(d / "CLAUDE.md", f"Claude Code ({tilde(d)})")
         line(s != "claude-code", f"Claude Code ({tilde(d)}) writes as {s}",
              f"tell HQ which account {tilde(d)} is: ~/hq/install.sh --claude-account {tilde(d)}=<name>")
         skills.append((has_skill(d / "skills", d / "plugins" / "cache"), f"Claude Code ({tilde(d)})"))
     for folder, f, label in ((".codex", "AGENTS.md", "Codex"), (".gemini", "GEMINI.md", "Antigravity / Gemini CLI"),
                              (".hermes", "SOUL.md", "Hermes"), (".openclaw/workspace", "AGENTS.md", "OpenClaw")):
         if (home / folder).is_dir() and (label != "Hermes" or (home / folder / f).exists()):
-            line(knows(home / folder / f), f"{label} knows about HQ ({tilde(home / folder / f)})", "rerun ~/hq/install.sh")
+            knows(home / folder / f, label)
     if (home / ".codex").is_dir():
         skills.append((has_skill(home / ".codex" / "skills", home / ".agents" / "skills", home / ".codex" / "plugins" / "cache"), "Codex"))
     for folder, label in ((".hermes", "Hermes"), (".openclaw", "OpenClaw"), (".cursor", "Cursor")):
@@ -2720,6 +2776,8 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
     sub.add_parser("doctor", parents=[common])
     sub.add_parser("path", parents=[common])
+    p = sub.add_parser("section")  # for install.sh
+    p.add_argument("file")
     p = sub.add_parser("merge-driver")
     p.add_argument("base")
     p.add_argument("current")
@@ -2739,7 +2797,7 @@ def main(argv=None):
                 "msg": cmd_msg, "inbox": cmd_inbox, "ack": cmd_ack, "sync": cmd_sync, "snapshot": cmd_snapshot,
                 "build": cmd_build, "pending": cmd_pending, "compiled": cmd_compiled, "find": cmd_find,
                 "lint": cmd_lint, "whoami": cmd_whoami, "config": cmd_config, "upgrade": cmd_upgrade, "init": cmd_init,
-                "doctor": cmd_doctor, "merge-driver": cmd_merge_driver}
+                "doctor": cmd_doctor, "section": cmd_section, "merge-driver": cmd_merge_driver}
     handlers[a.cmd](ctx, a)
     if getattr(ctx, "reexec", False):  # a pull replaced bin/hq: let the new engine rebuild the views and push
         os.environ["HQ_DIR"] = str(ctx.root)
