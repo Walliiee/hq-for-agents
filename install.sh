@@ -39,7 +39,8 @@ note() { CHANGED+=("$1"); }
 slugify() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/æ/ae/g; s/ø/oe/g; s/å/aa/g' | tr -c 'a-z0-9\n' '-' | sed -e 's/--*/-/g; s/^-//; s/-$//'; }
 
 # --- edit helpers (python, so multi-line edits are exact) ---------------------------------
-# block <file> <put|remove>: write or remove the managed HQ section between hq:begin/hq:end
+# block <file> <put|remove>: write or remove the managed HQ section between hq:begin/hq:end. Only a section
+# marked "(managed by": one that a person or an agent wrote themselves stays theirs.
 block() {
   python3 - "$1" "$2" "$HQ_DIR/system/snippet.md" <<'PY'
 import os, re, shutil, sys
@@ -50,7 +51,7 @@ src = open(snippet_file, encoding="utf-8").read()
 m = re.search(r"<!-- snippet:start -->\n(.*?)\n<!-- snippet:end -->", src, re.S)
 snippet = m.group(1).strip() if m else ""
 old = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
-pat = re.compile(r"\n*<!-- hq:begin[^\n]*-->.*?<!-- hq:end -->\n?", re.S)
+pat = re.compile(r"\n*<!-- hq:begin \(managed by[^\n]*-->.*?<!-- hq:end -->\n?", re.S)
 stripped = pat.sub("\n", old).rstrip("\n")
 if mode == "remove":
     new = (stripped + "\n") if stripped else ""
@@ -58,7 +59,7 @@ else:
     new = (stripped + "\n\n" if stripped else "") + f"{begin}\n{snippet}\n{end}\n"
 if new == old:
     sys.exit(3)  # unchanged
-if mode == "remove" and not new:
+if mode == "remove" and not new and not os.path.islink(path):
     os.remove(path)  # the file held nothing but the HQ section
     sys.exit(0)
 if old and not os.path.exists(path + ".hq-backup"):
@@ -271,6 +272,13 @@ case ":$PATH:" in *":$BIN_DIR:"*) ;; *) note "NOTE: $BIN_DIR is not on PATH; add
 # --- tools ---------------------------------------------------------------------------------
 if [ "$TOOLS" = 1 ]; then
   for f in $(instruction_files); do
+    case "$(HQ_CONFIG="$CFG" HQ_DIR="$HQ_DIR" python3 "$HQ_DIR/bin/hq" section "$f" || true)" in
+      managed|none) ;;
+      own) note "left $f alone: it has an HQ section of its own"; continue ;;
+      import) note "left $f alone: it imports a file with the HQ section"; continue ;;
+      link) note "left $f alone: it is a link to another file. To add the HQ section there, paste it from system/snippet.md"; continue ;;
+      *) note "WARNING: could not check $f, so left it alone"; continue ;;
+    esac
     rc=0; block "$f" put || rc=$?
     case "$rc" in
       0) note "added the HQ section to $f" ;;
