@@ -2228,12 +2228,47 @@ def cmd_section(ctx, a):
     print(hq_section(a.file))
 
 
+ENGINE_MARK = re.compile(r'^"""hq: .*\bHQ\b', re.M)
+
+
+def is_engine(path):
+    """True when the file is an HQ engine, any clone's bin/hq: told by the first line of its docstring."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return bool(ENGINE_MARK.search(f.read(400)))
+    except OSError:
+        return False
+
+
+def link_state(path, mine):
+    """What sits where `hq` gets linked, so install.sh and doctor agree on what may be replaced:
+    none (nothing there), this (a link to this clone), hq (a link to another HQ clone's engine),
+    old (a dangling link to the clone this machine was connected to before), or other (anything else:
+    another program that happens to be called hq, which is never touched)."""
+    path = str(path)
+    if not os.path.lexists(path):
+        return "none"
+    if not os.path.islink(path):
+        return "other"
+    target = os.readlink(path)
+    if not os.path.isabs(target):
+        target = os.path.join(os.path.dirname(path), target)
+    if os.path.exists(target):
+        if os.path.realpath(target) == os.path.realpath(mine):
+            return "this"
+        return "hq" if is_engine(target) else "other"
+    before = load_env_file()[1].get("HQ_DIR", "")
+    return "old" if before and os.path.normpath(target) == os.path.normpath(os.path.join(before, "bin", "hq")) else "other"
+
+
+def cmd_link_state(ctx, a):
+    print(link_state(a.path, ctx.root / "bin" / "hq"))
+
+
 def other_hq(found):
     """What answers to `hq` on PATH when it is not this engine: another HQ clone, or some other program."""
-    real = Path(os.path.realpath(found))
-    if real.name == "hq" and real.parent.name == "bin" and (real.parent.parent / "install.sh").is_file():
-        return f"another HQ clone, {tilde(real.parent.parent)}"
-    return "another program"
+    real = os.path.realpath(found)
+    return f"another HQ clone, {tilde(Path(real).parent.parent)}" if is_engine(real) else "another program"
 
 
 def other_hq_fix(found, mine):
@@ -2276,9 +2311,13 @@ def cmd_doctor(ctx, a):
     line(bool(drv), "merge driver for generated blocks", "run any hq write command once, or install.sh")
     found = shutil.which("hq")
     mine = ctx.root / "bin" / "hq"
+    spot = Path.home() / ".local" / "bin" / "hq"  # where install.sh links
     if found and os.path.realpath(found) != os.path.realpath(__file__):
         # another tool can ship a command with the same name: say which file answers, and a fix that works
         line(False, f"`hq` on PATH is {other_hq(found)} ({found})", other_hq_fix(found, mine))
+    elif not found and link_state(spot, mine) == "other":
+        line(False, "`hq` on PATH (not found)", f"{tilde(spot)} is another program, so leave it: link {mine} into "
+             "another folder on PATH, or call it by its full path")
     else:
         line(bool(found), f"`hq` on PATH ({found or 'not found'})",
              f"ln -sf {tilde(mine)} ~/.local/bin/hq and make sure ~/.local/bin is on PATH")
@@ -2803,6 +2842,8 @@ def main(argv=None):
     sub.add_parser("path", parents=[common])
     p = sub.add_parser("section")  # for install.sh
     p.add_argument("file")
+    p = sub.add_parser("link-state")  # for install.sh
+    p.add_argument("path")
     p = sub.add_parser("merge-driver")
     p.add_argument("base")
     p.add_argument("current")
@@ -2822,7 +2863,7 @@ def main(argv=None):
                 "msg": cmd_msg, "inbox": cmd_inbox, "ack": cmd_ack, "sync": cmd_sync, "snapshot": cmd_snapshot,
                 "build": cmd_build, "pending": cmd_pending, "compiled": cmd_compiled, "find": cmd_find,
                 "lint": cmd_lint, "whoami": cmd_whoami, "config": cmd_config, "upgrade": cmd_upgrade, "init": cmd_init,
-                "doctor": cmd_doctor, "section": cmd_section, "merge-driver": cmd_merge_driver}
+                "doctor": cmd_doctor, "section": cmd_section, "link-state": cmd_link_state, "merge-driver": cmd_merge_driver}
     handlers[a.cmd](ctx, a)
     if getattr(ctx, "reexec", False):  # a pull replaced bin/hq: let the new engine rebuild the views and push
         os.environ["HQ_DIR"] = str(ctx.root)

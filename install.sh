@@ -182,16 +182,10 @@ print(" ".join(f"{short(d)}={n}" for d, n in sorted(m.items())))
 PY
 }
 
-# replaceable <path>: nothing is there, or a link to an HQ clone's bin/hq (this clone, another one, or one that
-# has since moved). Anything else is another program that happens to be called hq, and is never touched.
-replaceable() {
-  [ -e "$1" ] || [ -L "$1" ] || return 0
-  [ -L "$1" ] || return 1
-  local t; t="$(readlink "$1")"
-  case "$t" in /*) ;; *) t="$(dirname "$1")/$t" ;; esac
-  case "$t" in */bin/hq) ;; *) return 1 ;; esac
-  [ ! -e "$t" ] || [ -f "$(dirname "$(dirname "$t")")/install.sh" ]
-}
+# link_state: what sits where hq gets linked. none, this (a link to this clone), hq (a link to another HQ clone),
+# old (a dangling link to the clone this machine used before) or other: another program that happens to be
+# called hq, which is never touched. `hq link-state` decides, so doctor agrees; if it cannot say, nothing is touched.
+link_state() { HQ_CONFIG="$CFG" HQ_DIR="$HQ_DIR" python3 "$HQ_DIR/bin/hq" link-state "$BIN_DIR/hq" 2>/dev/null || echo other; }
 
 # --- uninstall ---------------------------------------------------------------------------
 if [ "$UNINSTALL" = 1 ]; then
@@ -205,7 +199,7 @@ if [ "$UNINSTALL" = 1 ]; then
     launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
     rm -f "$PLIST"; note "removed the launchd sync job"
   fi
-  if [ -L "$BIN_DIR/hq" ] && replaceable "$BIN_DIR/hq"; then rm -f "$BIN_DIR/hq"; note "removed $BIN_DIR/hq"; fi
+  case "$(link_state)" in this|old) rm -f "$BIN_DIR/hq"; note "removed $BIN_DIR/hq" ;; esac
   printf '%s\n' "${CHANGED[@]:-nothing to remove}"
   echo "Kept: $HQ_DIR and $CFG_DIR (delete them by hand if you want them gone). Backups of edited files end in .hq-backup."
   exit 0
@@ -262,6 +256,7 @@ ACCOUNTS="$(claude_accounts "$(existing HQ_CLAUDE_ACCOUNTS)")"
 mkdir -p "$CFG_DIR"
 before="$(cat "$CFG" 2>/dev/null || true)"
 cfg() { HQ_CONFIG="$CFG" HQ_DIR="$HQ_DIR" python3 "$HQ_DIR/bin/hq" config "$@" >/dev/null; }
+LINK_STATE="$(link_state)"  # asked before HQ_DIR changes: it tells a link to this machine's earlier clone from a stranger's
 cfg set HQ_DIR "$HQ_DIR"; cfg set HQ_WHO "$WHO"; cfg set HQ_MACHINE "$MACHINE"
 cfg set HQ_GIT_NAME "$GIT_NAME"; cfg set HQ_GIT_EMAIL "$GIT_EMAIL"
 if [ -n "$ACCOUNTS" ]; then cfg set HQ_CLAUDE_ACCOUNTS "$ACCOUNTS"; else cfg unset HQ_CLAUDE_ACCOUNTS; fi
@@ -279,17 +274,18 @@ fi
 # then runs this HQ's engine by its full path.
 mkdir -p "$BIN_DIR"
 HQ_CMD="$BIN_DIR/hq"
-if ! replaceable "$BIN_DIR/hq"; then
-  HQ_CMD="$HQ_DIR/bin/hq"
-  note "NOT LINKED: $BIN_DIR/hq is another program, left as it is. Agents that run hq reach it and not this HQ. Move it away and rerun install.sh, or call this HQ as $HQ_DIR/bin/hq."
-elif [ "$(readlink "$BIN_DIR/hq" 2>/dev/null || true)" != "$HQ_DIR/bin/hq" ]; then
-  ln -sf "$HQ_DIR/bin/hq" "$BIN_DIR/hq"; note "linked $BIN_DIR/hq"
-fi
+case "$LINK_STATE" in
+  this) ;;
+  none|hq|old) ln -sf "$HQ_DIR/bin/hq" "$BIN_DIR/hq"; note "linked $BIN_DIR/hq" ;;
+  *) HQ_CMD="$HQ_DIR/bin/hq"
+     note "NOT LINKED: $BIN_DIR/hq is another program, left as it is. Move it away and rerun install.sh, or call this HQ as $HQ_DIR/bin/hq." ;;
+esac
 chmod +x "$HQ_DIR/bin/hq" "$HQ_DIR/install.sh"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) note "NOTE: $BIN_DIR is not on PATH; add it to your shell profile" ;; esac
 first="$(command -v hq 2>/dev/null || true)"
-if [ "$HQ_CMD" = "$BIN_DIR/hq" ] && [ -n "$first" ] && ! [ "$first" -ef "$HQ_DIR/bin/hq" ]; then
-  note "NOTE: on PATH, hq is $first and not this HQ ($BIN_DIR/hq). Agents that run hq reach the other program. Put $BIN_DIR ahead of $(dirname "$first") on PATH, or remove $first if you do not use it."
+if [ -n "$first" ] && ! [ "$first" -ef "$HQ_DIR/bin/hq" ]; then
+  fix=""; [ "$HQ_CMD" != "$BIN_DIR/hq" ] || fix=" Put $BIN_DIR ahead of $(dirname "$first") on PATH, or remove $first if you do not use it."
+  note "NOTE: on PATH, hq is $first and not this HQ. Agents that run hq reach that program.$fix"
 fi
 
 # --- tools ---------------------------------------------------------------------------------
