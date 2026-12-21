@@ -131,12 +131,14 @@ if [ "$SKILL" = 1 ]; then
       [ -z "$(find "$d/plugins/cache" -path '*/skills/hq/SKILL.md' 2>/dev/null | head -1)" ] || continue
       byhand="claude plugin marketplace add $DIR && claude plugin install hq@hq-for-agents"
       [ "$d" = "$HOME/.claude" ] || byhand="CLAUDE_CONFIG_DIR=$d on both: $byhand"
-      plugin() { if [ "$d" = "$HOME/.claude" ]; then claude plugin "$@"; else CLAUDE_CONFIG_DIR="$d" claude plugin "$@"; fi; }
+      # each call names its account: the shell this runs in may be set to another one
+      plugin() { if [ "$d" = "$HOME/.claude" ]; then ( unset CLAUDE_CONFIG_DIR; claude plugin "$@" ); else CLAUDE_CONFIG_DIR="$d" claude plugin "$@"; fi; }
       # The marketplace is this clone, not the repo on GitHub: no second clone, and no git credentials of its own.
-      plugin marketplace add "$DIR" >/dev/null 2>&1 || true   # fails when it was added before; the install decides
+      # Adding fails when a marketplace of that name is there already; then it is theirs to keep, and the install decides.
+      if plugin marketplace add "$DIR" >/dev/null 2>&1; then market=added; else market=kept; fi
       if plugin install hq@hq-for-agents >/dev/null 2>&1; then
         say "installed the hq plugin for Claude Code ($d)"
-        mkdir -p "$HOME/.config/hq" && echo "$d" >> "$HOME/.config/hq/setup-plugins"   # for install.sh --uninstall
+        mkdir -p "$HOME/.config/hq" && printf '%s\t%s\n' "$market" "$d" >> "$HOME/.config/hq/setup-plugins"   # for install.sh --uninstall
       else
         say "could not install the hq plugin for Claude Code ($d). By hand: $byhand"
       fi

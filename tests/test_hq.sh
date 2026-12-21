@@ -454,6 +454,7 @@ cat > "$G/bin/claude" <<'EOF'
 echo "${CLAUDE_CONFIG_DIR:-default} $*" >> "$FAKE_GH/claude.calls"
 case "$*" in "plugin install hq@hq-for-agents")
   d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/hq-for-agents/hq/skills/hq"; mkdir -p "$d" && : > "$d/SKILL.md" ;;
+  "plugin marketplace add "*) [ ! -f "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/market-taken" ] ;;   # a marketplace of that name is there already
 esac
 EOF
 chmod +x "$G/bin/gh" "$G/bin/claude"
@@ -467,7 +468,8 @@ check "setup.sh stops when gh is not logged in, before it changes anything" '[ "
 : > "$G/loggedin"
 mkdir -p "$T/s1/.codex" "$T/s1/.hermes/skills/hq" "$T/s1/.claude" "$T/s1/.claude-work"
 for d in .claude .claude-work; do echo '{}' > "$T/s1/$d/settings.json"; done; echo mine > "$T/s1/.hermes/skills/hq/SKILL.md"
-setup "$T/s1" --machine one; rc=$?
+: > "$T/s1/.claude-work/market-taken"
+CLAUDE_CONFIG_DIR="$T/s1/.claude-work" setup "$T/s1" --machine one; rc=$?   # run from a shell that is set to the second account
 check "first machine: a private copy of the template is created and cloned to ~/hq" '[ "$rc" = 0 ] && [ -d "$G/alex/hq.git" ] && [ -f "$T/s1/hq/bin/hq" ] && grep -q "^repo create alex/hq --private --template Walliiee/hq-for-agents$" "$G/calls"'
 check "first machine: hq init ran as this machine and reached the repo" 'git --git-dir="$G/alex/hq.git" log --format=%s | grep -q "^hq: init (alex-human@one)$"'
 check "first machine: install.sh connected it" 'grep -q "^HQ_MACHINE=one$" "$T/s1/.config/hq/env" && [ "$T/s1/.local/bin/hq" -ef "$T/s1/hq/bin/hq" ] && grep -q "hq:begin" "$T/s1/.codex/AGENTS.md"'
@@ -495,7 +497,8 @@ git -C "$T/s2/hq" config remote.origin.url https://github.com/alex/hq.git; : > "
 setup "$T/s2" --machine renamed; rc=$?
 git -C "$T/s2/hq" config remote.origin.url "$G/alex/hq.git"; rm "$G/alex/hq.git/PUBLIC"
 check "a rerun stops when the HQ's repo has become public, before install.sh changes anything" '[ "$rc" = 1 ] && grep -q "alex/hq is public" "$T/setup.out" && cmp -s "$T/s2/.config/hq/env" "$T/s2env.before"'
-HOME="$T/s1" HQ_CONFIG="$T/s1/.config/hq/env" FAKE_GH="$G" PATH="$G/bin:$T/s1/.local/bin:$PATH" bash "$T/s1/hq/install.sh" --uninstall >/dev/null 2>&1
+HOME="$T/s1" HQ_CONFIG="$T/s1/.config/hq/env" FAKE_GH="$G" CLAUDE_CONFIG_DIR="$T/s1/.claude-work" PATH="$G/bin:$T/s1/.local/bin:$PATH" bash "$T/s1/hq/install.sh" --uninstall >/dev/null 2>&1
+check "--uninstall removes the marketplace only where setup.sh added it" 'grep -q "^default plugin marketplace remove hq-for-agents$" "$G/claude.calls" && ! grep -q "^$T/s1/.claude-work plugin marketplace remove" "$G/claude.calls"'
 check "--uninstall removes the Claude Code plugin from the accounts setup.sh installed it in" 'grep -q "^default plugin uninstall hq@hq-for-agents$" "$G/claude.calls" && grep -q "^$T/s1/.claude-work plugin uninstall hq@hq-for-agents$" "$G/claude.calls" && [ ! -e "$T/s1/.config/hq/setup-plugins" ]'
 check "--uninstall removes the skill link setup.sh made, and not someone's own skill" '[ ! -e "$T/s1/.codex/skills/hq" ] && [ ! -L "$T/s1/.codex/skills/hq" ] && [ -f "$T/s1/.hermes/skills/hq/SKILL.md" ]'
 else SKIP=$((SKIP+1)); echo "  skip setup.sh (template only)"; fi
