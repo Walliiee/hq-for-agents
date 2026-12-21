@@ -430,7 +430,8 @@ check "a public remote loses an old sync job" '[ ! -e "$T/phome/Library/LaunchAg
 echo "== setup.sh: one command per machine"
 if [ "$TEMPLATE" = 1 ]; then
 # stand-ins: gh serves bare repos from a folder (a file named PUBLIC in one makes it public), claude records its
-# calls and "installs" the plugin into the config folder it was given
+# calls and "installs" the plugin into the config folder it was given; a file named market-taken in a config folder
+# means that account already has a marketplace called hq-for-agents
 G="$T/gh"; mkdir -p "$G/bin" "$G/tpl"
 ( cd "$SRC" && tar --exclude=.git -cf - . ) | ( cd "$G/tpl" && tar -xf - )
 ( cd "$G/tpl" && git init -q -b main && git config user.email t@e.x && git config user.name t && git add -A && git commit -qm template )
@@ -439,12 +440,12 @@ cat > "$G/bin/gh" <<'EOF'
 #!/bin/sh
 root="$FAKE_GH"; echo "$*" >> "$root/calls"
 case "$1 $2" in
-  "auth status") [ -f "$root/loggedin" ] ;;
-  "api user") case "$*" in *--jq*) echo "1 alex Alex" ;; *) echo alex ;; esac ;;
+  "auth status") [ -f "$root/loggedin" ] && [ ! -f "$root/stale-account" ] ;;   # as gh: fails when any account's login is stale
+  "api user") [ -f "$root/loggedin" ] || exit 1; case "$*" in *--jq*) echo "1 alex Alex" ;; *) echo alex ;; esac ;;
   "repo view") [ -d "$root/$3.git" ] || exit 1; if [ -f "$root/$3.git/PUBLIC" ]; then echo PUBLIC; else echo PRIVATE; fi ;;
   "repo create") r="$3"; t=""; while [ $# -gt 0 ]; do [ "$1" != --template ] || t="$2"; shift; done
                  mkdir -p "$(dirname "$root/$r.git")" && git clone -q --bare "$root/$t.git" "$root/$r.git" ;;
-  "repo clone") git clone -q "$root/$3.git" "$4" ;;
+  "repo clone") git clone -q "$root/$3.git" "$4" && { [ ! -f "$root/git-no-login" ] || git -C "$4" config remote.origin.url "$root/no-login.git"; } ;;
   api\ repos/*) p="${2#repos/}"; git --git-dir="$root/${p%%/contents/*}.git" cat-file -e "HEAD:${p#*/contents/}" 2>/dev/null ;;
   *) exit 1 ;;
 esac
@@ -454,8 +455,8 @@ cat > "$G/bin/claude" <<'EOF'
 echo "${CLAUDE_CONFIG_DIR:-default} $*" >> "$FAKE_GH/claude.calls"
 case "$*" in "plugin install hq@hq-for-agents")
   d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/hq-for-agents/hq/skills/hq"; mkdir -p "$d" && : > "$d/SKILL.md" ;;
-  "plugin marketplace add "*) [ ! -f "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/market-taken" ] ;;   # a marketplace of that name is there already
-esac
+  "plugin marketplace list --json") if [ -f "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/market-taken" ]; then echo '[{"name": "hq-for-agents"}]'; else echo '[]'; fi ;;
+esac   # as the real one: adding a marketplace whose name is taken succeeds, and points it at the new source
 EOF
 chmod +x "$G/bin/gh" "$G/bin/claude"
 setup() {  # setup <home> [setup.sh args]
@@ -473,7 +474,9 @@ CLAUDE_CONFIG_DIR="$T/s1/.claude-work" setup "$T/s1" --machine one; rc=$?   # ru
 check "first machine: a private copy of the template is created and cloned to ~/hq" '[ "$rc" = 0 ] && [ -d "$G/alex/hq.git" ] && [ -f "$T/s1/hq/bin/hq" ] && grep -q "^repo create alex/hq --private --template Walliiee/hq-for-agents$" "$G/calls"'
 check "first machine: hq init ran as this machine and reached the repo" 'git --git-dir="$G/alex/hq.git" log --format=%s | grep -q "^hq: init (alex-human@one)$"'
 check "first machine: install.sh connected it" 'grep -q "^HQ_MACHINE=one$" "$T/s1/.config/hq/env" && [ "$T/s1/.local/bin/hq" -ef "$T/s1/hq/bin/hq" ] && grep -q "hq:begin" "$T/s1/.codex/AGENTS.md"'
+check "the check install.sh ends with already sees the skills setup.sh installed" 'grep -q "^ok   hq skill for Codex" "$T/setup.out" && grep -q "^ok   hq skill for Claude Code (~/.claude)" "$T/setup.out"'
 check "the skill is linked for Codex, and a skill that is already there is left alone" '[ "$T/s1/.codex/skills/hq" -ef "$T/s1/hq/skills/hq" ] && [ ! -L "$T/s1/.hermes/skills/hq" ] && [ "$(ls -A "$T/s1/.hermes/skills/hq")" = SKILL.md ] && [ "$(cat "$T/s1/.hermes/skills/hq/SKILL.md")" = mine ]'
+check "a marketplace of that name that an account already has is not pointed somewhere else" '! grep -q "^$T/s1/.claude-work plugin marketplace add" "$G/claude.calls"'
 check "the Claude Code plugin is installed from the clone, for each account" 'grep -q "^default plugin marketplace add $T/s1/hq$" "$G/claude.calls" && grep -q "^default plugin install hq@hq-for-agents$" "$G/claude.calls" && grep -q "^$T/s1/.claude-work plugin install hq@hq-for-agents$" "$G/claude.calls"'
 n="$(wc -l < "$G/claude.calls")"; setup "$T/s1" --machine one; rc=$?
 check "a second run changes nothing and says so" '[ "$rc" = 0 ] && grep -q "is already an HQ on this machine" "$T/setup.out" && grep -q "nothing needed changing" "$T/setup.out" && [ "$(wc -l < "$G/claude.calls")" = "$n" ] && [ "$(grep -c "^repo create" "$G/calls")" = 1 ] && [ "$(git -C "$T/s1/hq" log --format=%s | grep -c "^hq: init")" = 1 ]'
@@ -497,6 +500,18 @@ git -C "$T/s2/hq" config remote.origin.url https://github.com/alex/hq.git; : > "
 setup "$T/s2" --machine renamed; rc=$?
 git -C "$T/s2/hq" config remote.origin.url "$G/alex/hq.git"; rm "$G/alex/hq.git/PUBLIC"
 check "a rerun stops when the HQ's repo has become public, before install.sh changes anything" '[ "$rc" = 1 ] && grep -q "alex/hq is public" "$T/setup.out" && cmp -s "$T/s2/.config/hq/env" "$T/s2env.before"'
+# GitHub keeps the capitals of a login; someone types --repo without them
+git -C "$T/s2/hq" config remote.origin.url https://github.com/Alex/HQ.git
+setup "$T/s2" --machine two --no-skill --repo alex/hq; rc=$?
+git -C "$T/s2/hq" config remote.origin.url "$G/alex/hq.git"
+check "a rerun accepts --repo typed in another case than GitHub's" '[ "$rc" = 0 ] && grep -q "is already an HQ on this machine" "$T/setup.out" && ! grep -q "not alex/hq" "$T/setup.out"'
+: > "$G/stale-account"; setup "$T/s5" --machine five --no-skill; rc=$?; rm "$G/stale-account"
+check "a stale login of another gh account does not stop setup.sh" '[ "$rc" = 0 ] && grep -q "found your HQ: alex/hq" "$T/setup.out" && [ -f "$T/s5/hq/log.md" ]'
+# gh is logged in and git by itself is not (a file named git-no-login): the clone works, and no later sync would
+: > "$G/git-no-login"; setup "$T/s6" --machine six --no-skill; rc=$?; rm "$G/git-no-login"
+check "setup.sh stops when git cannot reach the repo gh just cloned, and says how to fix it" '[ "$rc" = 1 ] && grep -q "gh auth setup-git" "$T/setup.out" && [ -d "$T/s6/hq" ] && [ ! -e "$T/s6/.config" ]'
+git -C "$T/s6/hq" config remote.origin.url "$G/alex/hq.git"; setup "$T/s6" --machine six --no-skill; rc=$?
+check "after that fix, the same command finishes the setup" '[ "$rc" = 0 ] && grep -q "^HQ_MACHINE=six$" "$T/s6/.config/hq/env"'
 HOME="$T/s1" HQ_CONFIG="$T/s1/.config/hq/env" FAKE_GH="$G" CLAUDE_CONFIG_DIR="$T/s1/.claude-work" PATH="$G/bin:$T/s1/.local/bin:$PATH" bash "$T/s1/hq/install.sh" --uninstall >/dev/null 2>&1
 check "--uninstall removes the marketplace only where setup.sh added it" 'grep -q "^default plugin marketplace remove hq-for-agents$" "$G/claude.calls" && ! grep -q "^$T/s1/.claude-work plugin marketplace remove" "$G/claude.calls"'
 check "--uninstall removes the Claude Code plugin from the accounts setup.sh installed it in" 'grep -q "^default plugin uninstall hq@hq-for-agents$" "$G/claude.calls" && grep -q "^$T/s1/.claude-work plugin uninstall hq@hq-for-agents$" "$G/claude.calls" && [ ! -e "$T/s1/.config/hq/setup-plugins" ]'

@@ -6,7 +6,7 @@
 # The first machine gets your own private copy of the template (<your GitHub login>/hq), cloned to ~/hq and
 # prepared with `hq init`. Every other machine clones that copy. Both then run install.sh and get the hq skill.
 # It stops before changing anything when the folder is already something else, when the repo is public or is
-# not an HQ, or when gh is not logged in.
+# not an HQ, or when gh is not logged in; and right after cloning when git by itself cannot reach the repo.
 set -euo pipefail
 
 usage() {
@@ -46,6 +46,7 @@ is_hq() { [ -d "$1/.git" ] && [ -f "$1/bin/hq" ] && [ -f "$1/install.sh" ]; }
 has_file() { gh api "repos/$1/contents/$2" >/dev/null 2>&1; }   # has_file <owner/name> <path>
 repo_is_hq() { has_file "$1" bin/hq && has_file "$1" install.sh; }
 public_stop() { stop "$1 is public, and machine snapshots list your local repos and their state" "gh repo edit $1 --visibility private, or choose another repo: --repo <owner>/<name>"; }
+lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 # slug <git url>: owner/name of a GitHub remote, empty for anything else
 slug() { printf '%s' "$1" | sed -n -E 's#.*github\.com[:/]([^/]+/[^/]+)$#\1#p' | sed -e 's/\.git$//'; }
 
@@ -59,21 +60,20 @@ CREATED=0
 if [ -e "$DIR" ] || [ -L "$DIR" ]; then
   is_hq "$DIR" || stop "$DIR exists and is not an HQ (another tool may use that folder)" "choose another folder: --dir ~/my-hq"
   have="$(slug "$(git -C "$DIR" config --get remote.origin.url 2>/dev/null || true)")"
-  [ -z "$REPO" ] || [ -z "$have" ] || [ "$have" = "$REPO" ] || stop "$DIR is the HQ $have, not $REPO" "choose another folder for $REPO: --dir ~/my-hq"
+  # GitHub keeps the capitals of a name and takes it in any case, so alex/hq and Alex/HQ are one repo
+  [ -z "$REPO" ] || [ -z "$have" ] || [ "$(lc "$have")" = "$(lc "$REPO")" ] || stop "$DIR is the HQ $have, not $REPO" "choose another folder for $REPO: --dir ~/my-hq"
   [ -n "$REPO" ] || REPO="$have"
   # a clone made earlier, or by hand, needs no gh; where gh can tell that its repo is public, stop as for a new one
-  if [ -n "$have" ] && command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+  if [ -n "$have" ] && command -v gh >/dev/null; then
     [ "$(gh repo view "$have" --json visibility -q .visibility 2>/dev/null || true)" != PUBLIC ] || public_stop "$have"
   fi
   say "$DIR is already an HQ on this machine"
 else
   command -v gh >/dev/null || stop "gh (the GitHub CLI) is not installed" "install it from https://cli.github.com and run gh auth login, or follow 'By hand' in the README"
-  gh auth status >/dev/null 2>&1 || stop "gh is not logged in" "gh auth login"
-  if [ -z "$REPO" ]; then
-    login="$(gh api user -q .login 2>/dev/null || true)"
-    [ -n "$login" ] || stop "could not read your GitHub login from gh" "name the repo yourself: --repo <owner>/hq"
-    REPO="$login/hq"
-  fi
+  # asked of GitHub as the account gh uses: `gh auth status` also fails when some other account's login is stale
+  login="$(gh api user -q .login 2>/dev/null || true)"
+  [ -n "$login" ] || stop "gh is not logged in to github.com, or cannot reach it" "gh auth status says which; to log in: gh auth login"
+  [ -n "$REPO" ] || REPO="$login/hq"
   vis="$(gh repo view "$REPO" --json visibility -q .visibility 2>/dev/null || true)"
   if [ -z "$vis" ]; then
     say "creating $REPO as a private repo from $TEMPLATE"
@@ -92,6 +92,9 @@ else
   mkdir -p "$(dirname "$DIR")"
   gh repo clone "$REPO" "$DIR" -- -q || stop "could not clone $REPO to $DIR" "check gh auth status and that $DIR can be written"
   is_hq "$DIR" || stop "$REPO was cloned to $DIR, but it is not an HQ" "remove $DIR and choose another repo: --repo <owner>/<name>"
+  # gh cloned it with its own login; from here on hq syncs with plain git, which needs a login of its own
+  GIT_TERMINAL_PROMPT=0 git -C "$DIR" ls-remote origin HEAD >/dev/null 2>&1 \
+    || stop "gh cloned $REPO to $DIR, but git by itself cannot reach it, and hq syncs with git" "let git use your gh login: gh auth setup-git (or log git in your own way), then run this again"
 fi
 
 # --- a fresh copy of the template is prepared once ------------------------------------------
@@ -104,11 +107,8 @@ elif [ "$CREATED" = 0 ]; then
   say "this HQ is already prepared: skipping hq init"
 fi
 
-# --- connect this machine --------------------------------------------------------------------
-bash "$DIR/install.sh" ${PASS[@]+"${PASS[@]}"}
-
 # --- the hq skill ----------------------------------------------------------------------------
-# A skill someone already has, ours or their own, is never replaced.
+# Before install.sh, so the check it ends with sees them. A skill someone already has, ours or their own, is never replaced.
 if [ "$SKILL" = 1 ]; then
   link_skill() {  # link_skill <tool folder> <label> <skills folder> [another skills folder the tool reads]
     [ -d "$1" ] || return 0
@@ -134,8 +134,9 @@ if [ "$SKILL" = 1 ]; then
       # each call names its account: the shell this runs in may be set to another one
       plugin() { if [ "$d" = "$HOME/.claude" ]; then ( unset CLAUDE_CONFIG_DIR; claude plugin "$@" ); else CLAUDE_CONFIG_DIR="$d" claude plugin "$@"; fi; }
       # The marketplace is this clone, not the repo on GitHub: no second clone, and no git credentials of its own.
-      # Adding fails when a marketplace of that name is there already; then it is theirs to keep, and the install decides.
-      if plugin marketplace add "$DIR" >/dev/null 2>&1; then market=added; else market=kept; fi
+      # Adding one whose name is taken would point theirs at this clone, so one that is there stays as it is.
+      if plugin marketplace list --json 2>/dev/null | grep -q '"name": *"hq-for-agents"'; then market=kept
+      elif plugin marketplace add "$DIR" >/dev/null 2>&1; then market=added; else market=kept; fi
       if plugin install hq@hq-for-agents >/dev/null 2>&1; then
         say "installed the hq plugin for Claude Code ($d)"
         mkdir -p "$HOME/.config/hq" && printf '%s\t%s\n' "$market" "$d" >> "$HOME/.config/hq/setup-plugins"   # for install.sh --uninstall
@@ -145,6 +146,9 @@ if [ "$SKILL" = 1 ]; then
     done
   fi
 fi
+
+# --- connect this machine --------------------------------------------------------------------
+bash "$DIR/install.sh" ${PASS[@]+"${PASS[@]}"}
 
 echo
 echo "HQ is set up in $DIR."
