@@ -31,7 +31,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "2.2.3"
+VERSION = "2.2.4"
 
 TYPES = ("progress", "done", "decision", "blocker", "handoff", "learning", "idea")
 STATUSES = ("active", "waiting", "paused", "done", "idea", "dropped")
@@ -2228,6 +2228,26 @@ def cmd_section(ctx, a):
     print(hq_section(a.file))
 
 
+def other_hq(found):
+    """What answers to `hq` on PATH when it is not this engine: another HQ clone, or some other program."""
+    real = Path(os.path.realpath(found))
+    if real.name == "hq" and real.parent.name == "bin" and (real.parent.parent / "install.sh").is_file():
+        return f"another HQ clone, {tilde(real.parent.parent)}"
+    return "another program"
+
+
+def other_hq_fix(found, mine):
+    """The fix line for doctor: PATH order when this HQ is linked further back on PATH, otherwise how to get it linked."""
+    here = f"Until then agents that run `hq` reach {found}; this HQ is {mine}"
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d and os.path.realpath(os.path.join(d, "hq")) == os.path.realpath(mine):
+            ours, theirs = tilde(os.path.normpath(d)), tilde(os.path.normpath(os.path.dirname(found)))
+            return (f"put {ours} before {theirs} on PATH in your shell profile, "
+                    f"or remove {found} if you do not use it. {here}")
+    return (f"move {found} away and rerun {mine.parent.parent}/install.sh, or link {mine} into a folder "
+            f"earlier on PATH. {here}")
+
+
 def cmd_doctor(ctx, a):
     ok = True
 
@@ -2255,8 +2275,13 @@ def cmd_doctor(ctx, a):
     drv = git(ctx, "config", "--get", "merge.hq.driver").stdout.strip()
     line(bool(drv), "merge driver for generated blocks", "run any hq write command once, or install.sh")
     found = shutil.which("hq")
-    line(bool(found) and os.path.realpath(found) == os.path.realpath(__file__), f"`hq` on PATH ({found or 'not found'})",
-         "ln -sf ~/hq/bin/hq ~/.local/bin/hq and make sure ~/.local/bin is on PATH")
+    mine = ctx.root / "bin" / "hq"
+    if found and os.path.realpath(found) != os.path.realpath(__file__):
+        # another tool can ship a command with the same name: say which file answers, and a fix that works
+        line(False, f"`hq` on PATH is {other_hq(found)} ({found})", other_hq_fix(found, mine))
+    else:
+        line(bool(found), f"`hq` on PATH ({found or 'not found'})",
+             f"ln -sf {tilde(mine)} ~/.local/bin/hq and make sure ~/.local/bin is on PATH")
     if remote:
         r = git(ctx, "ls-remote", "--heads", "origin", "main", timeout=15)
         line(r.returncode == 0, "GitHub reachable with these credentials", (r.stderr or "").strip()[:200] or "check gh auth status")

@@ -40,7 +40,7 @@ You need git, Python 3.9+, macOS or Linux, and a GitHub account. `gh` is optiona
    ```
 
    Keep it private. Machine snapshots list your local repos and what is unpushed in them. Then run `~/hq/bin/hq init` once: it points `hq upgrade` at this repo, checks that `AGENTS.md` and an area exist, builds the first views and pushes them. If git has no name and email on this machine yet, it takes them from your `gh` login for this clone.
-2. **Connect the machine:** `~/hq/install.sh --machine laptop`. It links `hq` into `~/.local/bin`, writes your identity to `~/.config/hq/env`, adds a short HQ section to each agent's global instructions (Claude Code, Codex, Gemini CLI, Hermes, OpenClaw), runs `hq doctor` and syncs, once it has confirmed the repo is private (with `gh`, or by asking you). Run it again on every machine.
+2. **Connect the machine:** `~/hq/install.sh --machine laptop`. It links `hq` into `~/.local/bin`, writes your identity to `~/.config/hq/env`, adds a short HQ section to each agent's global instructions (Claude Code, Codex, Gemini CLI, Hermes, OpenClaw), runs `hq doctor` and syncs, once it has confirmed the repo is private (with `gh`, or by asking you). Run it again on every machine. If another tool on the machine has a command that is also called `hq`, `install.sh` leaves it alone and says so, and `hq doctor` names the one that answers.
 3. **Install the skill** so agents know when to write and when to read. In Claude Code:
 
    ```sh

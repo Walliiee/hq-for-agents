@@ -182,6 +182,17 @@ print(" ".join(f"{short(d)}={n}" for d, n in sorted(m.items())))
 PY
 }
 
+# replaceable <path>: nothing is there, or a link to an HQ clone's bin/hq (this clone, another one, or one that
+# has since moved). Anything else is another program that happens to be called hq, and is never touched.
+replaceable() {
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  [ -L "$1" ] || return 1
+  local t; t="$(readlink "$1")"
+  case "$t" in /*) ;; *) t="$(dirname "$1")/$t" ;; esac
+  case "$t" in */bin/hq) ;; *) return 1 ;; esac
+  [ ! -e "$t" ] || [ -f "$(dirname "$(dirname "$t")")/install.sh" ]
+}
+
 # --- uninstall ---------------------------------------------------------------------------
 if [ "$UNINSTALL" = 1 ]; then
   for f in $(instruction_files); do
@@ -194,7 +205,7 @@ if [ "$UNINSTALL" = 1 ]; then
     launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
     rm -f "$PLIST"; note "removed the launchd sync job"
   fi
-  if [ -L "$BIN_DIR/hq" ]; then rm -f "$BIN_DIR/hq"; note "removed $BIN_DIR/hq"; fi
+  if [ -L "$BIN_DIR/hq" ] && replaceable "$BIN_DIR/hq"; then rm -f "$BIN_DIR/hq"; note "removed $BIN_DIR/hq"; fi
   printf '%s\n' "${CHANGED[@]:-nothing to remove}"
   echo "Kept: $HQ_DIR and $CFG_DIR (delete them by hand if you want them gone). Backups of edited files end in .hq-backup."
   exit 0
@@ -264,12 +275,22 @@ if [ -n "$GIT_EMAIL" ]; then
 fi
 
 # --- the command ---------------------------------------------------------------------------
+# Another tool can ship a command that is also called hq. It is never replaced, and the rest of this script
+# then runs this HQ's engine by its full path.
 mkdir -p "$BIN_DIR"
-if [ "$(readlink "$BIN_DIR/hq" 2>/dev/null || true)" != "$HQ_DIR/bin/hq" ]; then
+HQ_CMD="$BIN_DIR/hq"
+if ! replaceable "$BIN_DIR/hq"; then
+  HQ_CMD="$HQ_DIR/bin/hq"
+  note "NOT LINKED: $BIN_DIR/hq is another program, left as it is. Agents that run hq reach it and not this HQ. Move it away and rerun install.sh, or call this HQ as $HQ_DIR/bin/hq."
+elif [ "$(readlink "$BIN_DIR/hq" 2>/dev/null || true)" != "$HQ_DIR/bin/hq" ]; then
   ln -sf "$HQ_DIR/bin/hq" "$BIN_DIR/hq"; note "linked $BIN_DIR/hq"
 fi
 chmod +x "$HQ_DIR/bin/hq" "$HQ_DIR/install.sh"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) note "NOTE: $BIN_DIR is not on PATH; add it to your shell profile" ;; esac
+first="$(command -v hq 2>/dev/null || true)"
+if [ "$HQ_CMD" = "$BIN_DIR/hq" ] && [ -n "$first" ] && ! [ "$first" -ef "$HQ_DIR/bin/hq" ]; then
+  note "NOTE: on PATH, hq is $first and not this HQ ($BIN_DIR/hq). Agents that run hq reach the other program. Put $BIN_DIR ahead of $(dirname "$first") on PATH, or remove $first if you do not use it."
+fi
 
 # --- tools ---------------------------------------------------------------------------------
 if [ "$TOOLS" = 1 ]; then
@@ -291,7 +312,7 @@ if [ "$TOOLS" = 1 ]; then
   done
 fi
 # HQ is read on request, not at every session start, so the hook is off unless asked for (and a rerun removes it).
-cmd="\"$BIN_DIR/hq\" context --here --brief --no-pull 2>/dev/null || true"
+cmd="\"$HQ_CMD\" context --here --brief --no-pull 2>/dev/null || true"
 for d in $(claude_dirs); do
   if [ "$CLAUDE_HOOK" = 1 ]; then
     if hook "$d/settings.json" add "$cmd"; then note "added the HQ SessionStart hook to $d/settings.json"; fi
@@ -359,10 +380,10 @@ EOF
 fi
 
 # --- check, then the first sync (only to a private remote; see above) -----------------------
-"$BIN_DIR/hq" doctor || true
+"$HQ_CMD" doctor || true
 echo
 case "$privacy" in
-  private) "$BIN_DIR/hq" sync -s human || true ;;
+  private) "$HQ_CMD" sync -s human || true ;;
   public)  note "NOT SYNCED: $remote is a public repo. Make it private (gh repo edit --visibility private), then run hq sync." ;;
   *)       note "NOT SYNCED: could not check that $remote is private. Rerun with --confirm-private once it is, or run hq sync yourself." ;;
 esac
