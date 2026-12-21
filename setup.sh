@@ -59,7 +59,9 @@ command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(sys.version_in
 CREATED=0
 if [ -e "$DIR" ] || [ -L "$DIR" ]; then
   is_hq "$DIR" || stop "$DIR exists and is not an HQ (another tool may use that folder)" "choose another folder: --dir ~/my-hq"
-  have="$(slug "$(git -C "$DIR" config --get remote.origin.url 2>/dev/null || true)")"
+  origin="$(git -C "$DIR" config --get remote.origin.url 2>/dev/null || true)"; have="$(slug "$origin")"
+  # an origin that is no plain GitHub address (a folder, another host, an ssh alias) cannot be held against --repo
+  [ -z "$REPO" ] || [ -n "$have" ] || stop "cannot tell whether $DIR is $REPO: its origin is ${origin:-not set}" "leave --repo out to use the HQ in $DIR, or choose another folder for $REPO: --dir ~/my-hq"
   # GitHub keeps the capitals of a name and takes it in any case, so alex/hq and Alex/HQ are one repo
   [ -z "$REPO" ] || [ -z "$have" ] || [ "$(lc "$have")" = "$(lc "$REPO")" ] || stop "$DIR is the HQ $have, not $REPO" "choose another folder for $REPO: --dir ~/my-hq"
   [ -n "$REPO" ] || REPO="$have"

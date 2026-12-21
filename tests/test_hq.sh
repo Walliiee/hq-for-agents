@@ -565,6 +565,8 @@ git -C "$T/s2/hq" config remote.origin.url https://github.com/alex/hq.git; : > "
 setup "$T/s2" --machine renamed; rc=$?
 git -C "$T/s2/hq" config remote.origin.url "$G/alex/hq.git"; rm "$G/alex/hq.git/PUBLIC"
 check "a rerun stops when the HQ's repo has become public, before install.sh changes anything" '[ "$rc" = 1 ] && grep -q "alex/hq is public" "$T/setup.out" && cmp -s "$T/s2/.config/hq/env" "$T/s2env.before"'
+cp "$T/s2/.config/hq/env" "$T/s2env.before"; setup "$T/s2" --machine renamed --no-skill --repo alex/other; rc=$?   # s2's origin is a folder
+check "a rerun with --repo stops when the origin of the folder cannot be held against it" '[ "$rc" = 1 ] && grep -q "cannot tell whether $T/s2/hq is alex/other" "$T/setup.out" && cmp -s "$T/s2/.config/hq/env" "$T/s2env.before"'
 # GitHub keeps the capitals of a login; someone types --repo without them
 git -C "$T/s2/hq" config remote.origin.url https://github.com/Alex/HQ.git
 setup "$T/s2" --machine two --no-skill --repo alex/hq; rc=$?
