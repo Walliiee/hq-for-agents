@@ -111,13 +111,14 @@ fi
 
 # --- the hq skill ----------------------------------------------------------------------------
 # Before install.sh, so the check it ends with sees them. A skill someone already has, ours or their own, is never replaced.
+ADDED=0
 if [ "$SKILL" = 1 ]; then
   link_skill() {  # link_skill <tool folder> <label> <skills folder> [another skills folder the tool reads]
     [ -d "$1" ] || return 0
     local s; for s in "$3" "${4:-}"; do
       [ -z "$s" ] || { [ ! -e "$s/hq" ] && [ ! -L "$s/hq" ]; } || return 0
     done
-    if mkdir -p "$3" && ln -s "$DIR/skills/hq" "$3/hq"; then say "linked the hq skill for $2 ($3/hq)"
+    if mkdir -p "$3" && ln -s "$DIR/skills/hq" "$3/hq"; then ADDED=1; say "linked the hq skill for $2 ($3/hq)"
     else say "could not link the hq skill for $2. By hand: ln -s $DIR/skills/hq $3/hq"; fi
   }
   link_skill "$HOME/.codex" Codex "$HOME/.codex/skills" "$HOME/.agents/skills"
@@ -140,13 +141,16 @@ if [ "$SKILL" = 1 ]; then
       if plugin marketplace list --json 2>/dev/null | grep -q '"name": *"hq-for-agents"'; then market=kept
       elif plugin marketplace add "$DIR" >/dev/null 2>&1; then market=added; else market=kept; fi
       if plugin install hq@hq-for-agents >/dev/null 2>&1; then
-        say "installed the hq plugin for Claude Code ($d)"
+        ADDED=1; say "installed the hq plugin for Claude Code ($d)"
         mkdir -p "$HOME/.config/hq" && printf '%s\t%s\n' "$market" "$d" >> "$HOME/.config/hq/setup-plugins"   # for install.sh --uninstall
       else
         say "could not install the hq plugin for Claude Code ($d). By hand: $byhand"
       fi
     done
   fi
+  # an HQ made before setup.sh existed: its install.sh --uninstall does not know what was added here
+  [ "$ADDED" = 0 ] || grep -q setup-plugins "$DIR/install.sh" \
+    || say "NOTE: this HQ's engine is older than this setup.sh, so its install.sh --uninstall leaves the hq skill installed here. After hq upgrade it removes it."
 fi
 
 # --- connect this machine --------------------------------------------------------------------

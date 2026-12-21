@@ -539,6 +539,7 @@ CLAUDE_CONFIG_DIR="$T/s1/.claude-work" setup "$T/s1" --machine one; rc=$?   # ru
 check "first machine: a private copy of the template is created and cloned to ~/hq" '[ "$rc" = 0 ] && [ -d "$G/alex/hq.git" ] && [ -f "$T/s1/hq/bin/hq" ] && grep -q "^repo create alex/hq --private --template Walliiee/hq-for-agents$" "$G/calls"'
 check "first machine: hq init ran as this machine and reached the repo" 'git --git-dir="$G/alex/hq.git" log --format=%s | grep -q "^hq: init (alex-human@one)$"'
 check "first machine: install.sh connected it" 'grep -q "^HQ_MACHINE=one$" "$T/s1/.config/hq/env" && [ "$T/s1/.local/bin/hq" -ef "$T/s1/hq/bin/hq" ] && grep -q "hq:begin" "$T/s1/.codex/AGENTS.md"'
+check "no word about an older engine when the HQ has this one" '! grep -q "older than this setup.sh" "$T/setup.out"'
 check "the check install.sh ends with already sees the skills setup.sh installed" 'grep -q "^ok   hq skill for Codex" "$T/setup.out" && grep -q "^ok   hq skill for Claude Code (~/.claude)" "$T/setup.out"'
 check "the skill is linked for Codex, and a skill that is already there is left alone" '[ "$T/s1/.codex/skills/hq" -ef "$T/s1/hq/skills/hq" ] && [ ! -L "$T/s1/.hermes/skills/hq" ] && [ "$(ls -A "$T/s1/.hermes/skills/hq")" = SKILL.md ] && [ "$(cat "$T/s1/.hermes/skills/hq/SKILL.md")" = mine ]'
 check "a marketplace of that name that an account already has is not pointed somewhere else" '! grep -q "^$T/s1/.claude-work plugin marketplace add" "$G/claude.calls"'
@@ -579,6 +580,11 @@ check "a stale login of another gh account does not stop setup.sh" '[ "$rc" = 0 
 check "setup.sh stops when git cannot reach the repo gh just cloned, and says how to fix it" '[ "$rc" = 1 ] && grep -q "gh auth setup-git" "$T/setup.out" && [ -d "$T/s6/hq" ] && [ ! -e "$T/s6/.config" ]'
 git -C "$T/s6/hq" config remote.origin.url "$G/alex/hq.git"; setup "$T/s6" --machine six --no-skill; rc=$?
 check "after that fix, the same command finishes the setup" '[ "$rc" = 0 ] && grep -q "^HQ_MACHINE=six$" "$T/s6/.config/hq/env"'
+# an HQ whose engine is older than this setup.sh: its install.sh --uninstall does not know what setup.sh adds (s2 has no skill yet)
+perl -pi -e 's/setup-plugins/setup-plugs/g' "$T/s2/hq/install.sh"; setup "$T/s2" --machine two; rc=$?; git -C "$T/s2/hq" checkout -q -- install.sh
+check "with an older engine in the HQ, setup.sh says that --uninstall leaves the skill until hq upgrade" '[ "$rc" = 0 ] && [ -L "$T/s2/.codex/skills/hq" ] && grep -q "older than this setup.sh" "$T/setup.out"'
+setup "$T/s2" --machine two; rc=$?
+check "and says nothing of it when it installs nothing" '[ "$rc" = 0 ] && ! grep -q "older than this setup.sh" "$T/setup.out"'
 HOME="$T/s1" HQ_CONFIG="$T/s1/.config/hq/env" FAKE_GH="$G" CLAUDE_CONFIG_DIR="$T/s1/.claude-work" PATH="$G/bin:$T/s1/.local/bin:$PATH" bash "$T/s1/hq/install.sh" --uninstall >/dev/null 2>&1
 check "--uninstall removes the marketplace only where setup.sh added it" 'grep -q "^default plugin marketplace remove hq-for-agents$" "$G/claude.calls" && ! grep -q "^$T/s1/.claude-work plugin marketplace remove" "$G/claude.calls"'
 check "--uninstall removes the Claude Code plugin from the accounts setup.sh installed it in" 'grep -q "^default plugin uninstall hq@hq-for-agents$" "$G/claude.calls" && grep -q "^$T/s1/.claude-work plugin uninstall hq@hq-for-agents$" "$G/claude.calls" && [ ! -e "$T/s1/.config/hq/setup-plugins" ]'
