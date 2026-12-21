@@ -193,6 +193,19 @@ if [ "$UNINSTALL" = 1 ]; then
   for s in "$HOME/.codex/skills/hq" "$HOME/.hermes/skills/hq" "$HOME/.openclaw/skills/hq"; do  # links setup.sh made
     if [ -L "$s" ] && [ "$s" -ef "$HQ_DIR/skills/hq" ]; then rm -f "$s"; note "removed the hq skill link $s"; fi
   done
+  if [ -f "$CFG_DIR/setup-plugins" ]; then  # the Claude Code accounts setup.sh installed the plugin in, one folder a line
+    while IFS= read -r d; do
+      [ -n "$d" ] || continue
+      plugin() { if [ "$d" = "$HOME/.claude" ]; then claude plugin "$@"; else CLAUDE_CONFIG_DIR="$d" claude plugin "$@"; fi; }
+      if command -v claude >/dev/null && plugin uninstall hq@hq-for-agents >/dev/null 2>&1; then
+        plugin marketplace remove hq-for-agents >/dev/null 2>&1 || true
+        note "removed the hq plugin from Claude Code ($d)"
+      else
+        note "could not remove the hq plugin from Claude Code ($d). By hand: claude plugin uninstall hq@hq-for-agents"
+      fi
+    done < "$CFG_DIR/setup-plugins"
+    rm -f "$CFG_DIR/setup-plugins"
+  fi
   if [ -f "$PLIST" ]; then
     launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
     rm -f "$PLIST"; note "removed the launchd sync job"

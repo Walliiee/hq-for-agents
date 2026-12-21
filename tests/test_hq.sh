@@ -472,7 +472,7 @@ check "first machine: a private copy of the template is created and cloned to ~/
 check "first machine: hq init ran as this machine and reached the repo" 'git --git-dir="$G/alex/hq.git" log --format=%s | grep -q "^hq: init (alex-human@one)$"'
 check "first machine: install.sh connected it" 'grep -q "^HQ_MACHINE=one$" "$T/s1/.config/hq/env" && [ "$T/s1/.local/bin/hq" -ef "$T/s1/hq/bin/hq" ] && grep -q "hq:begin" "$T/s1/.codex/AGENTS.md"'
 check "the skill is linked for Codex, and a skill that is already there is left alone" '[ "$T/s1/.codex/skills/hq" -ef "$T/s1/hq/skills/hq" ] && [ ! -L "$T/s1/.hermes/skills/hq" ] && [ "$(ls -A "$T/s1/.hermes/skills/hq")" = SKILL.md ] && [ "$(cat "$T/s1/.hermes/skills/hq/SKILL.md")" = mine ]'
-check "the Claude Code plugin is installed from the new repo, for each account" 'grep -q "^default plugin marketplace add alex/hq$" "$G/claude.calls" && grep -q "^default plugin install hq@hq-for-agents$" "$G/claude.calls" && grep -q "^$T/s1/.claude-work plugin install hq@hq-for-agents$" "$G/claude.calls"'
+check "the Claude Code plugin is installed from the clone, for each account" 'grep -q "^default plugin marketplace add $T/s1/hq$" "$G/claude.calls" && grep -q "^default plugin install hq@hq-for-agents$" "$G/claude.calls" && grep -q "^$T/s1/.claude-work plugin install hq@hq-for-agents$" "$G/claude.calls"'
 n="$(wc -l < "$G/claude.calls")"; setup "$T/s1" --machine one; rc=$?
 check "a second run changes nothing and says so" '[ "$rc" = 0 ] && grep -q "is already an HQ on this machine" "$T/setup.out" && grep -q "nothing needed changing" "$T/setup.out" && [ "$(wc -l < "$G/claude.calls")" = "$n" ] && [ "$(grep -c "^repo create" "$G/calls")" = 1 ] && [ "$(git -C "$T/s1/hq" log --format=%s | grep -c "^hq: init")" = 1 ]'
 mkdir -p "$T/s2/.codex"; setup "$T/s2" --machine two --no-skill; rc=$?
@@ -487,7 +487,16 @@ check "--dir puts HQ in another folder" '[ "$rc" = 0 ] && [ "$T/s3/.local/bin/hq
 check "a public repo stops setup.sh before it clones" '[ "$rc" = 1 ] && grep -q "alex/hq is public" "$T/setup.out" && [ ! -e "$T/s4/hq" ] && [ ! -e "$T/s4/.config" ]'
 git init -q --bare -b main "$G/alex/notes.git"; setup "$T/s4" --machine four --repo alex/notes; rc=$?
 check "a repo that is not an HQ stops setup.sh before it clones" '[ "$rc" = 1 ] && grep -q "alex/notes exists and is not an HQ" "$T/setup.out" && [ ! -e "$T/s4/hq" ]'
-HOME="$T/s1" HQ_CONFIG="$T/s1/.config/hq/env" PATH="$T/s1/.local/bin:$PATH" bash "$T/s1/hq/install.sh" --uninstall >/dev/null 2>&1
+( mkdir -p "$G/half/bin" && cd "$G/half" && git init -q -b main && git config user.email t@e.x && git config user.name t && echo x > bin/hq && git add -A && git commit -qm half ) && git clone -q --bare "$G/half" "$G/alex/half.git"
+setup "$T/s4" --machine four --repo alex/half; rc=$?
+check "a repo with bin/hq and no install.sh is not an HQ either, and is not cloned" '[ "$rc" = 1 ] && grep -q "alex/half exists and is not an HQ" "$T/setup.out" && [ ! -e "$T/s4/hq" ]'
+# a clone that is already here, whose GitHub repo has since been made public
+git -C "$T/s2/hq" config remote.origin.url https://github.com/alex/hq.git; : > "$G/alex/hq.git/PUBLIC"; cp "$T/s2/.config/hq/env" "$T/s2env.before"
+setup "$T/s2" --machine renamed; rc=$?
+git -C "$T/s2/hq" config remote.origin.url "$G/alex/hq.git"; rm "$G/alex/hq.git/PUBLIC"
+check "a rerun stops when the HQ's repo has become public, before install.sh changes anything" '[ "$rc" = 1 ] && grep -q "alex/hq is public" "$T/setup.out" && cmp -s "$T/s2/.config/hq/env" "$T/s2env.before"'
+HOME="$T/s1" HQ_CONFIG="$T/s1/.config/hq/env" FAKE_GH="$G" PATH="$G/bin:$T/s1/.local/bin:$PATH" bash "$T/s1/hq/install.sh" --uninstall >/dev/null 2>&1
+check "--uninstall removes the Claude Code plugin from the accounts setup.sh installed it in" 'grep -q "^default plugin uninstall hq@hq-for-agents$" "$G/claude.calls" && grep -q "^$T/s1/.claude-work plugin uninstall hq@hq-for-agents$" "$G/claude.calls" && [ ! -e "$T/s1/.config/hq/setup-plugins" ]'
 check "--uninstall removes the skill link setup.sh made, and not someone's own skill" '[ ! -e "$T/s1/.codex/skills/hq" ] && [ ! -L "$T/s1/.codex/skills/hq" ] && [ -f "$T/s1/.hermes/skills/hq/SKILL.md" ]'
 else SKIP=$((SKIP+1)); echo "  skip setup.sh (template only)"; fi
 

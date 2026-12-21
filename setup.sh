@@ -44,6 +44,8 @@ say()  { echo "setup: $*"; }
 stop() { echo "setup.sh: $1" >&2; [ -z "${2:-}" ] || echo "  -> $2" >&2; exit 1; }
 is_hq() { [ -d "$1/.git" ] && [ -f "$1/bin/hq" ] && [ -f "$1/install.sh" ]; }
 has_file() { gh api "repos/$1/contents/$2" >/dev/null 2>&1; }   # has_file <owner/name> <path>
+repo_is_hq() { has_file "$1" bin/hq && has_file "$1" install.sh; }
+public_stop() { stop "$1 is public, and machine snapshots list your local repos and their state" "gh repo edit $1 --visibility private, or choose another repo: --repo <owner>/<name>"; }
 # slug <git url>: owner/name of a GitHub remote, empty for anything else
 slug() { printf '%s' "$1" | sed -n -E 's#.*github\.com[:/]([^/]+/[^/]+)$#\1#p' | sed -e 's/\.git$//'; }
 
@@ -59,6 +61,10 @@ if [ -e "$DIR" ] || [ -L "$DIR" ]; then
   have="$(slug "$(git -C "$DIR" config --get remote.origin.url 2>/dev/null || true)")"
   [ -z "$REPO" ] || [ -z "$have" ] || [ "$have" = "$REPO" ] || stop "$DIR is the HQ $have, not $REPO" "choose another folder for $REPO: --dir ~/my-hq"
   [ -n "$REPO" ] || REPO="$have"
+  # a clone made earlier, or by hand, needs no gh; where gh can tell that its repo is public, stop as for a new one
+  if [ -n "$have" ] && command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+    [ "$(gh repo view "$have" --json visibility -q .visibility 2>/dev/null || true)" != PUBLIC ] || public_stop "$have"
+  fi
   say "$DIR is already an HQ on this machine"
 else
   command -v gh >/dev/null || stop "gh (the GitHub CLI) is not installed" "install it from https://cli.github.com and run gh auth login, or follow 'By hand' in the README"
@@ -74,13 +80,13 @@ else
     gh repo create "$REPO" --private --template "$TEMPLATE" >/dev/null || stop "could not create $REPO" "check gh auth status, or choose another name: --repo <owner>/<name>"
     CREATED=1
     # GitHub fills a new copy of a template a moment after it creates the repo
-    n=0; until has_file "$REPO" bin/hq; do
+    n=0; until repo_is_hq "$REPO"; do
       n=$((n + 1)); [ "$n" -lt 30 ] || stop "$REPO was created, but its files have not arrived yet" "run this again in a minute"
       sleep 2
     done
   else
-    [ "$vis" != PUBLIC ] || stop "$REPO is public, and machine snapshots list your local repos and their state" "gh repo edit $REPO --visibility private, or choose another repo: --repo <owner>/<name>"
-    has_file "$REPO" bin/hq || stop "$REPO exists and is not an HQ" "choose another name: --repo <owner>/<name>"
+    [ "$vis" != PUBLIC ] || public_stop "$REPO"
+    repo_is_hq "$REPO" || stop "$REPO exists and is not an HQ" "choose another name: --repo <owner>/<name>"
     say "found your HQ: $REPO"
   fi
   mkdir -p "$(dirname "$DIR")"
@@ -123,16 +129,14 @@ if [ "$SKILL" = 1 ]; then
       [ -f "$d/settings.json" ] || [ -d "$d/projects" ] || [ -f "$d/.claude.json" ] || continue
       [ ! -f "$d/skills/hq/SKILL.md" ] || continue
       [ -z "$(find "$d/plugins/cache" -path '*/skills/hq/SKILL.md' 2>/dev/null | head -1)" ] || continue
-      byhand="claude plugin marketplace add <you>/<your-hq> && claude plugin install hq@hq-for-agents"
+      byhand="claude plugin marketplace add $DIR && claude plugin install hq@hq-for-agents"
       [ "$d" = "$HOME/.claude" ] || byhand="CLAUDE_CONFIG_DIR=$d on both: $byhand"
-      if [ -z "$REPO" ]; then
-        say "Claude Code ($d): the plugin comes from your HQ repo on GitHub, which this clone does not name. By hand: $byhand"
-        continue
-      fi
       plugin() { if [ "$d" = "$HOME/.claude" ]; then claude plugin "$@"; else CLAUDE_CONFIG_DIR="$d" claude plugin "$@"; fi; }
-      plugin marketplace add "$REPO" >/dev/null 2>&1 || true   # fails when it was added before; the install decides
+      # The marketplace is this clone, not the repo on GitHub: no second clone, and no git credentials of its own.
+      plugin marketplace add "$DIR" >/dev/null 2>&1 || true   # fails when it was added before; the install decides
       if plugin install hq@hq-for-agents >/dev/null 2>&1; then
         say "installed the hq plugin for Claude Code ($d)"
+        mkdir -p "$HOME/.config/hq" && echo "$d" >> "$HOME/.config/hq/setup-plugins"   # for install.sh --uninstall
       else
         say "could not install the hq plugin for Claude Code ($d). By hand: $byhand"
       fi
