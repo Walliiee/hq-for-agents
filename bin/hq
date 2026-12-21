@@ -2271,16 +2271,20 @@ def other_hq(found):
     return f"another HQ clone, {tilde(Path(real).parent.parent)}" if is_engine(real) else "another program"
 
 
-def other_hq_fix(found, mine):
-    """The fix line for doctor: PATH order when this HQ is linked further back on PATH, otherwise how to get it linked."""
+def other_hq_fix(found, mine, spot):
+    """The fix line for doctor: PATH order when this HQ is linked further back on PATH, otherwise how to get it
+    linked. `spot` is where install.sh links; when another program sits there, a rerun would not help."""
     here = f"Until then agents that run `hq` reach {found}; this HQ is {mine}"
+    theirs = tilde(os.path.normpath(os.path.dirname(found)))
     for d in os.environ.get("PATH", "").split(os.pathsep):
         if d and os.path.realpath(os.path.join(d, "hq")) == os.path.realpath(mine):
-            ours, theirs = tilde(os.path.normpath(d)), tilde(os.path.normpath(os.path.dirname(found)))
-            return (f"put {ours} before {theirs} on PATH in your shell profile, "
+            return (f"put {tilde(os.path.normpath(d))} before {theirs} on PATH in your shell profile, "
                     f"or remove {found} if you do not use it. {here}")
-    return (f"move {found} away and rerun {mine.parent.parent}/install.sh, or link {mine} into a folder "
-            f"earlier on PATH. {here}")
+    if link_state(spot, mine) == "other":
+        move = f", or move {found} away and rerun {mine.parent.parent}/install.sh" if os.path.realpath(found) == os.path.realpath(spot) else ""
+        return (f"{tilde(spot)} is another program, so install.sh cannot link there: link {mine} into a folder "
+                f"before {theirs} on PATH{move}. {here}")
+    return f"rerun {mine.parent.parent}/install.sh, then put {tilde(spot.parent)} before {theirs} on PATH. {here}"
 
 
 def cmd_doctor(ctx, a):
@@ -2314,7 +2318,7 @@ def cmd_doctor(ctx, a):
     spot = Path.home() / ".local" / "bin" / "hq"  # where install.sh links
     if found and os.path.realpath(found) != os.path.realpath(__file__):
         # another tool can ship a command with the same name: say which file answers, and a fix that works
-        line(False, f"`hq` on PATH is {other_hq(found)} ({found})", other_hq_fix(found, mine))
+        line(False, f"`hq` on PATH is {other_hq(found)} ({found})", other_hq_fix(found, mine, spot))
     elif not found and link_state(spot, mine) == "other":
         line(False, "`hq` on PATH (not found)", f"{tilde(spot)} is another program, so leave it: link {mine} into "
              "another folder on PATH, or call it by its full path")

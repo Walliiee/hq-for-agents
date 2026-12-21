@@ -421,6 +421,8 @@ other "$H/early/hq"
 early() { HOME="$H" HQ_CONFIG="$H/.config/hq/env" PATH="$H/early:$H/.local/bin:$PATH" "$@" 2>&1; }
 early bash "$T/A/install.sh" --who alex --machine box --no-tools > "$T/install.out"
 check "with a third hq earlier on PATH, install.sh names the one that answers" 'grep -q "NOT LINKED" "$T/install.out" && grep -q "NOTE: on PATH, hq is $H/early/hq and not this HQ" "$T/install.out"'
+out=$(early "$PY" "$T/A/bin/hq" doctor)
+check "with two other programs called hq, doctor does not send you to a rerun that cannot link" '[[ "$out" == *"so install.sh cannot link there: link $(cd "$T/A" && pwd -P)/bin/hq into a folder before ~/early on PATH. "* ]]'
 rm "$H/early/hq"
 # ~/.local/bin is not on PATH and no other hq is: doctor must not advise linking over the program that sits there
 nohq="$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do [ -x "$d/hq" ] || printf '%s:' "$d"; done)"
@@ -475,6 +477,10 @@ pinst "$T/U" "https://git.example.invalid/acme/hq.git" "$T/uhome" --sync 5; rc=$
 check "an unchecked remote: install.sh still finishes" '[ "$rc" = 0 ]'
 check "an unchecked remote is not synced" 'grep -q "NOT SYNCED: could not check" "$T/pinst.out" && [ -z "$(ls "$T/U/machines/" 2>/dev/null | grep pub)" ]'
 check "an unchecked remote gets no sync job" 'grep -q "NO SYNC JOB" "$T/pinst.out" && [ ! -e "$T/uhome/Library/LaunchAgents/local.hq.sync.plist" ] && [ ! -e "$T/launchctl.calls" ]'
+mkdir -p "$T/u2home/.local/bin"; printf '#!/bin/sh\necho "the other hq"\n' > "$T/u2home/.local/bin/hq"; chmod +x "$T/u2home/.local/bin/hq"
+pinst "$T/U2" "https://git.example.invalid/acme/hq.git" "$T/u2home"
+check "with another hq in the way, the sync to run by hand names this clone" 'grep -q "or run $(cd "$T/U2" && pwd -P)/bin/hq sync yourself" "$T/pinst.out" && ! grep -q "^the other hq$" "$T/pinst.out"'
+check "without one in the way, it stays plain hq sync" 'HOME="$T/uhome" PATH="$T/uhome/.local/bin:$PATH" bash "$T/U/install.sh" --who alex --machine pub --no-tools </dev/null 2>&1 | grep -q "or run hq sync yourself"'
 mkdir -p "$T/phome/Library/LaunchAgents" && echo old > "$T/phome/Library/LaunchAgents/local.hq.sync.plist"
 pinst "$T/P" "https://github.com/acme/public-hq.git" "$T/phome" --sync 5; rc=$?
 check "a public remote is not synced" '[ "$rc" = 0 ] && grep -q "NOT SYNCED: .* is a public repo" "$T/pinst.out" && [ -z "$(ls "$T/P/machines/" 2>/dev/null | grep pub)" ]'

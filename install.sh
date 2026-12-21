@@ -283,6 +283,8 @@ esac
 chmod +x "$HQ_DIR/bin/hq" "$HQ_DIR/install.sh"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) note "NOTE: $BIN_DIR is not on PATH; add it to your shell profile" ;; esac
 first="$(command -v hq 2>/dev/null || true)"
+HQ_SAY="$HQ_DIR/bin/hq"  # how the messages below name the command: plain hq only when that reaches this HQ
+if [ -n "$first" ] && [ "$first" -ef "$HQ_DIR/bin/hq" ]; then HQ_SAY="hq"; fi
 if [ -n "$first" ] && ! [ "$first" -ef "$HQ_DIR/bin/hq" ]; then
   fix=""; [ "$HQ_CMD" != "$BIN_DIR/hq" ] || fix=" Put $BIN_DIR ahead of $(dirname "$first") on PATH, or remove $first if you do not use it."
   note "NOTE: on PATH, hq is $first and not this HQ. Agents that run hq reach that program.$fix"
@@ -380,8 +382,8 @@ fi
 echo
 case "$privacy" in
   private) "$HQ_CMD" sync -s human || true ;;
-  public)  note "NOT SYNCED: $remote is a public repo. Make it private (gh repo edit --visibility private), then run hq sync." ;;
-  *)       note "NOT SYNCED: could not check that $remote is private. Rerun with --confirm-private once it is, or run hq sync yourself." ;;
+  public)  note "NOT SYNCED: $remote is a public repo. Make it private (gh repo edit --visibility private), then run $HQ_SAY sync." ;;
+  *)       note "NOT SYNCED: could not check that $remote is private. Rerun with --confirm-private once it is, or run $HQ_SAY sync yourself." ;;
 esac
 echo
 echo "HQ is connected on $MACHINE for $WHO."
