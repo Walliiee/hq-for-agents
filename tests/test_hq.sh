@@ -404,6 +404,67 @@ printf '@~/.claude/CLAUDE.md\n\n\n' > "$H/.claude-work/CLAUDE.md"; cp "$H/.claud
 inst --uninstall
 check "--uninstall removes only what install.sh wrote" '[ "$(cat "$H/.claude/CLAUDE.md")" = "# My rules" ] && same .hermes/SOUL.md && same .claude-work/CLAUDE.md && [ -L "$H/.gemini/GEMINI.md" ] && ! grep -q "hq:begin" "$T/shared/GEMINI.md"'
 
+echo "== another program that is also called hq"
+# Another tool ships a command with the same name. install.sh never replaces it, uses this HQ's own engine for
+# its check and first sync, and both install.sh and doctor say which program answers to `hq`. A link is only
+# replaced or removed when it is known to be HQ's: its target is an HQ engine, or the clone this machine used before.
+H="$T/ihome3"; mkdir -p "$H/.local/bin" "$H/other/bin" "$H/pkg/bin" "$H/early"
+other() { printf '#!/bin/sh\necho "the other hq"\n' > "$1"; chmod +x "$1"; }
+relink() { rm -f "$H/.local/bin/hq"; ln -s "$1" "$H/.local/bin/hq"; }
+other "$H/.local/bin/hq"                                                      # a program where install.sh links
+inst --no-tools; rc=$?
+check "install.sh leaves a program called hq alone, and says so" '[ "$rc" = 0 ] && [ ! -L "$H/.local/bin/hq" ] && grep -q "the other hq" "$H/.local/bin/hq" && grep -q "NOT LINKED: .*/.local/bin/hq is another program" "$T/install.out"'
+check "its check and first sync run this HQ, not the other program" '! grep -q "^the other hq$" "$T/install.out" && grep -q "HQ clone at" "$T/install.out"'
+out=$(doc)
+check "doctor names the program that answers to hq" '[[ "$out" == *"FIX  \`hq\` on PATH is another program ($H/.local/bin/hq)"* && "$out" == *"this HQ is $(cd "$T/A" && pwd -P)/bin/hq"* ]]'
+other "$H/early/hq"
+early() { HOME="$H" HQ_CONFIG="$H/.config/hq/env" PATH="$H/early:$H/.local/bin:$PATH" "$@" 2>&1; }
+early bash "$T/A/install.sh" --who alex --machine box --no-tools > "$T/install.out"
+check "with a third hq earlier on PATH, install.sh names the one that answers" 'grep -q "NOT LINKED" "$T/install.out" && grep -q "NOTE: on PATH, hq is $H/early/hq and not this HQ" "$T/install.out"'
+out=$(early "$PY" "$T/A/bin/hq" doctor)
+check "with two other programs called hq, doctor does not send you to a rerun that cannot link" '[[ "$out" == *"so install.sh cannot link there: link $(cd "$T/A" && pwd -P)/bin/hq into a folder before ~/early on PATH. "* ]]'
+mv "$H/.local/bin/hq" "$H/.local/bin/hq.kept"; ln -s "$H/early/hq" "$H/.local/bin/hq"   # where install.sh links: a link to the earlier one
+out=$(early "$PY" "$T/A/bin/hq" doctor)
+check "doctor does not send you to a rerun when a link to that program would still be in the way" '[[ "$out" == *"so install.sh cannot link there"* && "$out" != *"rerun"* ]]'
+rm "$H/.local/bin/hq"; mv "$H/.local/bin/hq.kept" "$H/.local/bin/hq"
+rm "$H/early/hq"
+# ~/.local/bin is not on PATH and no other hq is: doctor must not advise linking over the program that sits there
+nohq="$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do [ -x "$d/hq" ] || printf '%s:' "$d"; done)"
+out=$(HOME="$H" HQ_CONFIG="$H/.config/hq/env" PATH="${nohq%:}" "$(command -v "$PY")" "$T/A/bin/hq" doctor 2>&1)
+check "doctor does not advise linking over another program" '[[ "$out" == *"FIX  \`hq\` on PATH (not found)"* && "$out" == *"is another program, so leave it"* && "$out" != *"ln -sf"* ]]'
+inst --uninstall
+check "--uninstall leaves the other program" '[ -f "$H/.local/bin/hq" ] && [ ! -L "$H/.local/bin/hq" ]'
+other "$H/other/bin/hq.js"; relink "$H/other/bin/hq.js"                        # linked in, as a package manager does
+inst --no-tools
+check "a link to another program is not replaced" '[ "$(readlink "$H/.local/bin/hq")" = "$H/other/bin/hq.js" ] && grep -q "NOT LINKED" "$T/install.out"'
+inst --uninstall
+check "--uninstall leaves a link to another program" '[ "$(readlink "$H/.local/bin/hq")" = "$H/other/bin/hq.js" ]'
+other "$H/pkg/bin/hq"; echo "# another tool's installer" > "$H/pkg/install.sh"; relink "$H/pkg/bin/hq"   # laid out like an HQ clone
+inst --no-tools; inst --uninstall
+check "another program laid out like an HQ clone is not replaced or removed" '[ "$(readlink "$H/.local/bin/hq")" = "$H/pkg/bin/hq" ]'
+relink "$T/nowhere/bin/hq"                                                     # dangling, and not a clone this machine knew
+inst --no-tools; inst --uninstall
+check "a dangling link that was never this machine's HQ is not replaced or removed" '[ "$(readlink "$H/.local/bin/hq")" = "$T/nowhere/bin/hq" ]'
+perl -pi -e 's|^HQ_DIR=.*|HQ_DIR="'"$T"'/moved-away"|' "$H/.config/hq/env"; relink "$T/moved-away/bin/hq"   # the clone this machine used, since moved
+inst --no-tools
+check "a link to the clone this machine used before is replaced once that clone is gone" '[ "$H/.local/bin/hq" -ef "$T/A/bin/hq" ] && grep -q "^  linked .*/.local/bin/hq" "$T/install.out"'
+relink "$T/B/bin/hq"                                                           # another HQ clone that is still there
+inst --uninstall
+check "--uninstall leaves a link to another HQ clone" '[ "$H/.local/bin/hq" -ef "$T/B/bin/hq" ]'
+inst --no-tools
+check "install.sh takes over a link to another HQ clone" '[ "$H/.local/bin/hq" -ef "$T/A/bin/hq" ]'
+other "$H/early/hq"                                                           # earlier on PATH than the link
+early bash "$T/A/install.sh" --who alex --machine box --no-tools > "$T/install.out"
+check "install.sh says when another hq comes first on PATH" '[ -L "$H/.local/bin/hq" ] && grep -q "NOTE: on PATH, hq is $H/early/hq and not this HQ" "$T/install.out"'
+out=$(early "$PY" "$T/A/bin/hq" doctor)
+check "doctor says which folder to move ahead on PATH" '[[ "$out" == *"FIX  \`hq\` on PATH is another program ($H/early/hq)"* && "$out" == *"put ~/.local/bin before ~/early on PATH"* ]]'
+rm "$H/early/hq"; out=$(doc)
+check "doctor is content once this HQ answers to hq" '[[ "$out" == *"ok   \`hq\` on PATH ($H/.local/bin/hq)"* ]]'
+out=$(HOME="$H" HQ_CONFIG="$H/.config/hq/env" PATH="$H/.local/bin:$PATH" "$PY" "$T/B/bin/hq" doctor 2>&1)   # another clone's engine, this machine's HQ
+check "doctor judges PATH by the HQ this machine is set up for, whichever clone runs it" '[[ "$out" == *"ok   \`hq\` on PATH ($H/.local/bin/hq)"* ]]'
+inst --uninstall
+check "--uninstall removes this HQ's own link" '[ ! -e "$H/.local/bin/hq" ] && [ ! -L "$H/.local/bin/hq" ]'
+
 echo "== install.sh syncs only to a remote it knows is private"
 check "a remote on this machine counts as private: the first sync ran" '[ -f "$T/A/machines/alex-box.json" ]'
 # fakes: launchctl only records (a real one would load a job for the user running the tests), and gh
@@ -422,6 +483,10 @@ pinst "$T/U" "https://git.example.invalid/acme/hq.git" "$T/uhome" --sync 5; rc=$
 check "an unchecked remote: install.sh still finishes" '[ "$rc" = 0 ]'
 check "an unchecked remote is not synced" 'grep -q "NOT SYNCED: could not check" "$T/pinst.out" && [ -z "$(ls "$T/U/machines/" 2>/dev/null | grep pub)" ]'
 check "an unchecked remote gets no sync job" 'grep -q "NO SYNC JOB" "$T/pinst.out" && [ ! -e "$T/uhome/Library/LaunchAgents/local.hq.sync.plist" ] && [ ! -e "$T/launchctl.calls" ]'
+mkdir -p "$T/u2home/.local/bin"; printf '#!/bin/sh\necho "the other hq"\n' > "$T/u2home/.local/bin/hq"; chmod +x "$T/u2home/.local/bin/hq"
+pinst "$T/U2" "https://git.example.invalid/acme/hq.git" "$T/u2home"
+check "with another hq in the way, the sync to run by hand names this clone" 'grep -q "or run $(cd "$T/U2" && pwd -P)/bin/hq sync yourself" "$T/pinst.out" && ! grep -q "^the other hq$" "$T/pinst.out"'
+check "without one in the way, it stays plain hq sync" 'HOME="$T/uhome" PATH="$T/uhome/.local/bin:$PATH" bash "$T/U/install.sh" --who alex --machine pub --no-tools </dev/null 2>&1 | grep -q "or run hq sync yourself"'
 mkdir -p "$T/phome/Library/LaunchAgents" && echo old > "$T/phome/Library/LaunchAgents/local.hq.sync.plist"
 pinst "$T/P" "https://github.com/acme/public-hq.git" "$T/phome" --sync 5; rc=$?
 check "a public remote is not synced" '[ "$rc" = 0 ] && grep -q "NOT SYNCED: .* is a public repo" "$T/pinst.out" && [ -z "$(ls "$T/P/machines/" 2>/dev/null | grep pub)" ]'
