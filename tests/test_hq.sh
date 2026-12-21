@@ -427,6 +427,70 @@ pinst "$T/P" "https://github.com/acme/public-hq.git" "$T/phome" --sync 5; rc=$?
 check "a public remote is not synced" '[ "$rc" = 0 ] && grep -q "NOT SYNCED: .* is a public repo" "$T/pinst.out" && [ -z "$(ls "$T/P/machines/" 2>/dev/null | grep pub)" ]'
 check "a public remote loses an old sync job" '[ ! -e "$T/phome/Library/LaunchAgents/local.hq.sync.plist" ] && grep -q "^bootout" "$T/launchctl.calls" && ! grep -q "^bootstrap" "$T/launchctl.calls"'
 
+echo "== setup.sh: one command per machine"
+if [ "$TEMPLATE" = 1 ]; then
+# stand-ins: gh serves bare repos from a folder (a file named PUBLIC in one makes it public), claude records its
+# calls and "installs" the plugin into the config folder it was given
+G="$T/gh"; mkdir -p "$G/bin" "$G/tpl"
+( cd "$SRC" && tar --exclude=.git -cf - . ) | ( cd "$G/tpl" && tar -xf - )
+( cd "$G/tpl" && git init -q -b main && git config user.email t@e.x && git config user.name t && git add -A && git commit -qm template )
+mkdir -p "$G/Walliiee" && git clone -q --bare "$G/tpl" "$G/Walliiee/hq-for-agents.git"
+cat > "$G/bin/gh" <<'EOF'
+#!/bin/sh
+root="$FAKE_GH"; echo "$*" >> "$root/calls"
+case "$1 $2" in
+  "auth status") [ -f "$root/loggedin" ] ;;
+  "api user") case "$*" in *--jq*) echo "1 alex Alex" ;; *) echo alex ;; esac ;;
+  "repo view") [ -d "$root/$3.git" ] || exit 1; if [ -f "$root/$3.git/PUBLIC" ]; then echo PUBLIC; else echo PRIVATE; fi ;;
+  "repo create") r="$3"; t=""; while [ $# -gt 0 ]; do [ "$1" != --template ] || t="$2"; shift; done
+                 mkdir -p "$(dirname "$root/$r.git")" && git clone -q --bare "$root/$t.git" "$root/$r.git" ;;
+  "repo clone") git clone -q "$root/$3.git" "$4" ;;
+  api\ repos/*) p="${2#repos/}"; git --git-dir="$root/${p%%/contents/*}.git" cat-file -e "HEAD:${p#*/contents/}" 2>/dev/null ;;
+  *) exit 1 ;;
+esac
+EOF
+cat > "$G/bin/claude" <<'EOF'
+#!/bin/sh
+echo "${CLAUDE_CONFIG_DIR:-default} $*" >> "$FAKE_GH/claude.calls"
+case "$*" in "plugin install hq@hq-for-agents")
+  d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/hq-for-agents/hq/skills/hq"; mkdir -p "$d" && : > "$d/SKILL.md" ;;
+esac
+EOF
+chmod +x "$G/bin/gh" "$G/bin/claude"
+setup() {  # setup <home> [setup.sh args]
+  local h="$1"; shift; mkdir -p "$h"
+  HOME="$h" HQ_CONFIG="$h/.config/hq/env" FAKE_GH="$G" HQ_SURFACE=human PATH="$G/bin:$h/.local/bin:$PATH" GIT_ALLOW_PROTOCOL=file \
+    bash "$SRC/setup.sh" --who alex "$@" </dev/null >"$T/setup.out" 2>&1
+}
+setup "$T/s0" --machine one; rc=$?
+check "setup.sh stops when gh is not logged in, before it changes anything" '[ "$rc" = 1 ] && grep -q "gh is not logged in" "$T/setup.out" && [ ! -e "$T/s0/hq" ] && [ ! -e "$T/s0/.config" ] && [ ! -d "$G/alex" ]'
+: > "$G/loggedin"
+mkdir -p "$T/s1/.codex" "$T/s1/.hermes/skills/hq" "$T/s1/.claude" "$T/s1/.claude-work"
+for d in .claude .claude-work; do echo '{}' > "$T/s1/$d/settings.json"; done; echo mine > "$T/s1/.hermes/skills/hq/SKILL.md"
+setup "$T/s1" --machine one; rc=$?
+check "first machine: a private copy of the template is created and cloned to ~/hq" '[ "$rc" = 0 ] && [ -d "$G/alex/hq.git" ] && [ -f "$T/s1/hq/bin/hq" ] && grep -q "^repo create alex/hq --private --template Walliiee/hq-for-agents$" "$G/calls"'
+check "first machine: hq init ran as this machine and reached the repo" 'git --git-dir="$G/alex/hq.git" log --format=%s | grep -q "^hq: init (alex-human@one)$"'
+check "first machine: install.sh connected it" 'grep -q "^HQ_MACHINE=one$" "$T/s1/.config/hq/env" && [ "$T/s1/.local/bin/hq" -ef "$T/s1/hq/bin/hq" ] && grep -q "hq:begin" "$T/s1/.codex/AGENTS.md"'
+check "the skill is linked for Codex, and a skill that is already there is left alone" '[ "$T/s1/.codex/skills/hq" -ef "$T/s1/hq/skills/hq" ] && [ ! -L "$T/s1/.hermes/skills/hq" ] && [ "$(ls -A "$T/s1/.hermes/skills/hq")" = SKILL.md ] && [ "$(cat "$T/s1/.hermes/skills/hq/SKILL.md")" = mine ]'
+check "the Claude Code plugin is installed from the new repo, for each account" 'grep -q "^default plugin marketplace add alex/hq$" "$G/claude.calls" && grep -q "^default plugin install hq@hq-for-agents$" "$G/claude.calls" && grep -q "^$T/s1/.claude-work plugin install hq@hq-for-agents$" "$G/claude.calls"'
+n="$(wc -l < "$G/claude.calls")"; setup "$T/s1" --machine one; rc=$?
+check "a second run changes nothing and says so" '[ "$rc" = 0 ] && grep -q "is already an HQ on this machine" "$T/setup.out" && grep -q "nothing needed changing" "$T/setup.out" && [ "$(wc -l < "$G/claude.calls")" = "$n" ] && [ "$(grep -c "^repo create" "$G/calls")" = 1 ] && [ "$(git -C "$T/s1/hq" log --format=%s | grep -c "^hq: init")" = 1 ]'
+mkdir -p "$T/s2/.codex"; setup "$T/s2" --machine two --no-skill; rc=$?
+check "another machine: the same command clones the HQ that exists and connects the machine" '[ "$rc" = 0 ] && grep -q "found your HQ: alex/hq" "$T/setup.out" && [ "$(grep -c "^repo create" "$G/calls")" = 1 ] && grep -q "^HQ_MACHINE=two$" "$T/s2/.config/hq/env" && [ "$(git -C "$T/s2/hq" log --format=%s | grep -c "^hq: init")" = 1 ]'
+check "another machine: its first sync reaches the repo" 'git --git-dir="$G/alex/hq.git" cat-file -e HEAD:machines/alex-two.json'
+check "--no-skill installs no skill" '[ ! -e "$T/s2/.codex/skills/hq" ] && [ ! -L "$T/s2/.codex/skills/hq" ]'
+mkdir -p "$T/s3/hq/companies"; setup "$T/s3" --machine three; rc=$?
+check "a folder that is something else stops setup.sh, untouched" '[ "$rc" = 1 ] && grep -q "exists and is not an HQ" "$T/setup.out" && [ "$(ls -A "$T/s3/hq")" = companies ] && [ ! -e "$T/s3/.config" ]'
+setup "$T/s3" --machine three --dir "$T/s3/my-hq"; rc=$?
+check "--dir puts HQ in another folder" '[ "$rc" = 0 ] && [ "$T/s3/.local/bin/hq" -ef "$T/s3/my-hq/bin/hq" ] && [ "$(ls -A "$T/s3/hq")" = companies ]'
+: > "$G/alex/hq.git/PUBLIC"; setup "$T/s4" --machine four; rc=$?; rm "$G/alex/hq.git/PUBLIC"
+check "a public repo stops setup.sh before it clones" '[ "$rc" = 1 ] && grep -q "alex/hq is public" "$T/setup.out" && [ ! -e "$T/s4/hq" ] && [ ! -e "$T/s4/.config" ]'
+git init -q --bare -b main "$G/alex/notes.git"; setup "$T/s4" --machine four --repo alex/notes; rc=$?
+check "a repo that is not an HQ stops setup.sh before it clones" '[ "$rc" = 1 ] && grep -q "alex/notes exists and is not an HQ" "$T/setup.out" && [ ! -e "$T/s4/hq" ]'
+HOME="$T/s1" HQ_CONFIG="$T/s1/.config/hq/env" PATH="$T/s1/.local/bin:$PATH" bash "$T/s1/hq/install.sh" --uninstall >/dev/null 2>&1
+check "--uninstall removes the skill link setup.sh made, and not someone's own skill" '[ ! -e "$T/s1/.codex/skills/hq" ] && [ ! -L "$T/s1/.codex/skills/hq" ] && [ -f "$T/s1/.hermes/skills/hq/SKILL.md" ]'
+else SKIP=$((SKIP+1)); echo "  skip setup.sh (template only)"; fi
+
 echo "== hq upgrade: only engine files change, and only after the new engine's tests pass"
 # a fake engine source: this engine as v9.9.9 with a protocol change and a stub test suite,
 # plus a branch whose tests fail
@@ -477,7 +541,7 @@ check "--dry-run lists the changes and changes nothing" '[[ "$out" == *"-> 9.9.9
 out=$(A upgrade -s claude-code 2>&1); echo "$out" | tail -3 | sed 's/^/    /'
 check "the upgrade lands the newest release" '[ "$(A version)" = "hq 9.9.9" ] && [[ "$out" == *"tests passed"* ]]'
 up=$(git -C "$T/A" log --format=%H --grep "upgrade engine to 9.9.9" -1)
-check "the upgrade commit touches only engine-owned paths" '[ -n "$up" ] && ! git -C "$T/A" show --name-only --format= "$up" | grep -vqE "^(bin/hq|install.sh|engine/|tests/|skills/hq/|\.claude-plugin/|\.github/workflows/test.yml|\.gitattributes|system/(compile|connect|gbrain|how-hq-works|lint|mailbox|surfaces)\.md|\.hq/engine-files)"'
+check "the upgrade commit touches only engine-owned paths" '[ -n "$up" ] && ! git -C "$T/A" show --name-only --format= "$up" | grep -vqE "^(bin/hq|install.sh|setup.sh|engine/|tests/|skills/hq/|\.claude-plugin/|\.github/workflows/test.yml|\.gitattributes|system/(compile|connect|gbrain|how-hq-works|lint|mailbox|surfaces)\.md|\.hq/engine-files)"'
 tcheck "owner text is untouched" 'grep -q "edited on A" "$T/A/AGENTS.md" && grep -q "Intro line." "$T/A/areas/work/README.md"'
 check "unsaved edits elsewhere stay unsaved" 'grep -q "unsaved on A" "$T/A/areas/work/app.md" && git -C "$T/A" status --porcelain | grep -q "areas/work/app.md"'
 check "the new engine rebuilt AGENTS.md and pushed" 'blk "$T/A/AGENTS.md" | grep -q "Protocol marker two." && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'

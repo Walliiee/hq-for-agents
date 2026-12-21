@@ -20,6 +20,12 @@ The instructions (a few lines) keep every agent aware that HQ exists; the skill 
 ## A machine
 
 ```sh
+bash <(curl -fsSL https://raw.githubusercontent.com/Walliiee/hq-for-agents/main/setup.sh) --machine laptop
+```
+
+`setup.sh` finds your HQ repo (`<your GitHub login>/hq`, or `--repo`), clones it to `~/hq`, runs `install.sh` and installs the `hq` skill for Claude Code, Codex, Hermes and OpenClaw where they are present and do not have it. On the very first machine it also creates the repo from the template and runs `hq init`. The same by hand:
+
+```sh
 gh repo clone <you>/<your-hq> ~/hq && ~/hq/install.sh --machine laptop
 ```
 

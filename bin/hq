@@ -31,7 +31,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "2.2.3"
+VERSION = "2.3.0"
 
 TYPES = ("progress", "done", "decision", "blocker", "handoff", "learning", "idea")
 STATUSES = ("active", "waiting", "paused", "done", "idea", "dropped")
@@ -62,7 +62,7 @@ ENGINE_FILES = ".hq/engine-files"  # the paths the engine owns; `hq upgrade` rep
 DEFAULT_ENGINE_SOURCE = "https://github.com/Walliiee/hq-for-agents.git"  # override: "engine": {"source": ...}
 # What this engine owns (kept equal to .hq/engine-files; a test checks). An upgrade may replace these even in an HQ
 # that has no .hq/engine-files yet; any other path a new release claims must not exist yet.
-BUILTIN_ENGINE_PATHS = ("bin/hq", "install.sh", "engine/", "tests/", "skills/hq/", ".claude-plugin/",
+BUILTIN_ENGINE_PATHS = ("bin/hq", "install.sh", "setup.sh", "engine/", "tests/", "skills/hq/", ".claude-plugin/",
                         ".github/workflows/test.yml", ".gitattributes", "system/compile.md", "system/connect.md",
                         "system/gbrain.md", "system/how-hq-works.md", "system/lint.md", "system/mailbox.md",
                         "system/surfaces.md")

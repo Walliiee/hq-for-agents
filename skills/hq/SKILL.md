@@ -86,7 +86,7 @@ End your reply with an `hq` block. The user forwards it to an agent with a shell
 
 ## Not set up
 
-If `hq` is missing and the user wants HQ:
+If `hq` is missing and the user wants HQ, and `gh` is logged in, one command does all of it on a machine: `bash <(curl -fsSL https://raw.githubusercontent.com/Walliiee/hq-for-agents/main/setup.sh) --machine <short name>`. It creates the user's private copy of the template (or finds the one they have), clones it to `~/hq`, runs `hq init` and `install.sh` and installs this skill. Ask which GitHub account owns it first if that is not the logged-in one (`--repo <owner>/hq`). Without `gh`, or when it stops, the same steps by hand:
 
 1. Ask the user once which GitHub account owns it, then create their own **private** copy of the template: `gh repo create <owner>/hq --private --template Walliiee/hq-for-agents --clone` (or clone the copy they already have) and move or clone it to `~/hq`. Never make it public: machine snapshots list local repos and their state.
 2. In a new copy, run `~/hq/bin/hq init` once (it sets the engine source, checks `AGENTS.md` and an area, builds the first views and pushes). Skip it for a copy that already has updates.
