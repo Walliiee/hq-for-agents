@@ -2281,7 +2281,9 @@ def other_hq_fix(found, mine, spot):
             return (f"put {tilde(os.path.normpath(d))} before {theirs} on PATH in your shell profile, "
                     f"or remove {found} if you do not use it. {here}")
     if link_state(spot, mine) == "other":
-        move = f", or move {found} away and rerun {mine.parent.parent}/install.sh" if os.path.realpath(found) == os.path.realpath(spot) else ""
+        # only when the program found IS the entry at the link spot; a link there to it would stay in the way
+        at_spot = os.path.basename(found) == spot.name and os.path.realpath(os.path.dirname(found)) == os.path.realpath(spot.parent)
+        move = f", or move {found} away and rerun {mine.parent.parent}/install.sh" if at_spot else ""
         return (f"{tilde(spot)} is another program, so install.sh cannot link there: link {mine} into a folder "
                 f"before {theirs} on PATH{move}. {here}")
     return f"rerun {mine.parent.parent}/install.sh, then put {tilde(spot.parent)} before {theirs} on PATH. {here}"
@@ -2316,7 +2318,7 @@ def cmd_doctor(ctx, a):
     found = shutil.which("hq")
     mine = ctx.root / "bin" / "hq"
     spot = Path.home() / ".local" / "bin" / "hq"  # where install.sh links
-    if found and os.path.realpath(found) != os.path.realpath(__file__):
+    if found and os.path.realpath(found) != os.path.realpath(mine):
         # another tool can ship a command with the same name: say which file answers, and a fix that works
         line(False, f"`hq` on PATH is {other_hq(found)} ({found})", other_hq_fix(found, mine, spot))
     elif not found and link_state(spot, mine) == "other":

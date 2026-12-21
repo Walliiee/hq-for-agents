@@ -423,6 +423,10 @@ early bash "$T/A/install.sh" --who alex --machine box --no-tools > "$T/install.o
 check "with a third hq earlier on PATH, install.sh names the one that answers" 'grep -q "NOT LINKED" "$T/install.out" && grep -q "NOTE: on PATH, hq is $H/early/hq and not this HQ" "$T/install.out"'
 out=$(early "$PY" "$T/A/bin/hq" doctor)
 check "with two other programs called hq, doctor does not send you to a rerun that cannot link" '[[ "$out" == *"so install.sh cannot link there: link $(cd "$T/A" && pwd -P)/bin/hq into a folder before ~/early on PATH. "* ]]'
+mv "$H/.local/bin/hq" "$H/.local/bin/hq.kept"; ln -s "$H/early/hq" "$H/.local/bin/hq"   # where install.sh links: a link to the earlier one
+out=$(early "$PY" "$T/A/bin/hq" doctor)
+check "doctor does not send you to a rerun when a link to that program would still be in the way" '[[ "$out" == *"so install.sh cannot link there"* && "$out" != *"rerun"* ]]'
+rm "$H/.local/bin/hq"; mv "$H/.local/bin/hq.kept" "$H/.local/bin/hq"
 rm "$H/early/hq"
 # ~/.local/bin is not on PATH and no other hq is: doctor must not advise linking over the program that sits there
 nohq="$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do [ -x "$d/hq" ] || printf '%s:' "$d"; done)"
@@ -456,6 +460,8 @@ out=$(early "$PY" "$T/A/bin/hq" doctor)
 check "doctor says which folder to move ahead on PATH" '[[ "$out" == *"FIX  \`hq\` on PATH is another program ($H/early/hq)"* && "$out" == *"put ~/.local/bin before ~/early on PATH"* ]]'
 rm "$H/early/hq"; out=$(doc)
 check "doctor is content once this HQ answers to hq" '[[ "$out" == *"ok   \`hq\` on PATH ($H/.local/bin/hq)"* ]]'
+out=$(HOME="$H" HQ_CONFIG="$H/.config/hq/env" PATH="$H/.local/bin:$PATH" "$PY" "$T/B/bin/hq" doctor 2>&1)   # another clone's engine, this machine's HQ
+check "doctor judges PATH by the HQ this machine is set up for, whichever clone runs it" '[[ "$out" == *"ok   \`hq\` on PATH ($H/.local/bin/hq)"* ]]'
 inst --uninstall
 check "--uninstall removes this HQ's own link" '[ ! -e "$H/.local/bin/hq" ] && [ ! -L "$H/.local/bin/hq" ]'
 
