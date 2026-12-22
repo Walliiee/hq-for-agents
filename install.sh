@@ -393,19 +393,29 @@ EOF
   note "launchd job local.hq.sync runs hq sync every $SYNC minutes (log: $CFG_DIR/sync.log)"
 fi
 
-# --- check, then the first sync (only to a private remote; see above) -----------------------
-"$HQ_CMD" doctor || true
-echo
+# --- the first sync (only to a private remote; see above), then the check --------------------
+# The sync comes first: it sets up what a new machine lacks (the merge driver, the repo list), so the
+# check shows the machine as it now is.
 case "$privacy" in
   private) "$HQ_CMD" sync -s human || true ;;
   public)  note "NOT SYNCED: $remote is a public repo. Make it private (gh repo edit --visibility private), then run $HQ_SAY sync." ;;
   *)       note "NOT SYNCED: could not check that $remote is private. Rerun with --confirm-private once it is, or run $HQ_SAY sync yourself." ;;
 esac
 echo
+doctor="$("$HQ_CMD" doctor 2>&1)" || true
+printf '%s\n' "$doctor"
+echo
 echo "HQ is connected on $MACHINE for $WHO."
 printf '  %s\n' "${CHANGED[@]:-nothing needed changing}"
-echo
-echo "Still by hand (each step is in $HQ_DIR/system/connect.md):"
-echo "  Skills: install the hq skill in each agent (README.md, 'Set it up', step 3); hq doctor shows which have it."
-echo "  Cursor: paste the section from system/snippet.md into Settings > Rules > User Rules."
-echo "  Codex: approve running hq outside the sandbox the first time, and choose always."
+# Left to the person: only what this machine still needs. The check above names the tools without the skill.
+# Whether the Cursor and Codex steps were done cannot be seen from here, so those two lines say when they apply.
+by_hand=()
+noskill="$(printf '%s\n' "$doctor" | sed -n -E 's/^-- +hq skill for (.*): not installed.*$/\1/p' | paste -sd, - | sed 's/,/, /g')"
+[ -z "$noskill" ] || by_hand+=("Skills: install the hq skill for $noskill (README.md, 'Set it up', step 3).")
+[ ! -d "$HOME/.cursor" ] || by_hand+=("Cursor, if you have not yet: paste the section from system/snippet.md into Settings > Rules > User Rules.")
+[ ! -d "$HOME/.codex" ] || by_hand+=("Codex, the first time it runs hq: approve running it outside the sandbox, and choose always.")
+if [ "${#by_hand[@]}" -gt 0 ]; then
+  echo
+  echo "By hand (each step is in $HQ_DIR/system/connect.md):"
+  printf '  %s\n' "${by_hand[@]}"
+fi
