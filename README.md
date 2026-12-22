@@ -30,7 +30,17 @@ Plus a page per project with its status, next step, open handoff and recent upda
 
 ## Set it up
 
-You need git, Python 3.9+, macOS or Linux, and a GitHub account. `gh` is optional but makes it smoother.
+You need git, Python 3.9+, macOS or Linux, and a GitHub account with [`gh`](https://cli.github.com) logged in. One command per machine:
+
+```sh
+bash <(curl -fsSL https://raw.githubusercontent.com/Walliiee/hq-for-agents/main/setup.sh) --machine laptop
+```
+
+On your first machine it creates `<you>/hq` as a private repo from this template, clones it to `~/hq`, runs `hq init` and `install.sh`, and installs the `hq` skill for the agents it finds. On every other machine the same line finds that repo and connects the machine. It stops before changing anything when `~/hq` is already something else, or when the repo is public or is not an HQ; `--dir` and `--repo` choose other names, and `--help` lists the rest. Then [make it yours](#make-it-yours) and tell an agent "log this to HQ" after the next thing it finishes.
+
+### By hand
+
+The same steps one at a time. `gh` is optional here but makes it smoother.
 
 1. **Make your own private copy.** Click **Use this template** on GitHub and choose **Private**, or:
 

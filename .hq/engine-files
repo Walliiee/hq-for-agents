@@ -2,6 +2,7 @@
 # including AGENTS.md outside its generated hq:protocol block. A path ending in / is a whole folder.
 bin/hq
 install.sh
+setup.sh
 engine/
 tests/
 skills/hq/
