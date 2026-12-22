@@ -503,15 +503,25 @@ NET_ERR = re.compile(r"Could not resolve host|unable to access|Operation not per
 
 # git reached the remote and had no login to offer, or one that was refused: the machine is online
 NO_LOGIN = re.compile(r"could not read (Username|Password)|Authentication failed", re.I)
-NO_LOGIN_FIX = ("git has no working login for GitHub on this machine (the network is fine). "
-                "If you use gh: `gh auth setup-git`")
-LOGIN_REFUSED = []  # non-empty once a pull or push in this run failed that way
+NO_KEY = re.compile(r"Permission denied \(publickey", re.I)
+LOGIN_FIX = {
+    "https": "git has no working login for GitHub on this machine (the network is fine). If you use gh: `gh auth setup-git`",
+    "ssh": ("GitHub did not accept this machine's SSH key (the network is fine). Load the key (`ssh-add`), "
+            "or check it with `ssh -T git@github.com`"),
+}
+LOGIN_REFUSED = []  # how the login failed, once a pull or push in this run failed that way
+
+
+def login_trouble(out):
+    """The LOGIN_FIX that fits what git said, or None when git did not get as far as logging in."""
+    kind = "ssh" if NO_KEY.search(out) else "https" if NO_LOGIN.search(out) else ""
+    return LOGIN_FIX.get(kind)
 
 
 def unreachable(out):
     """What pull and push answer when they did not get through. Why is kept for the message."""
-    if NO_LOGIN.search(out):
-        LOGIN_REFUSED.append(True)
+    if login_trouble(out):
+        LOGIN_REFUSED.append(login_trouble(out))
     return "offline"
 
 
@@ -720,7 +730,7 @@ def say_push(result):
     if result == "no-remote":
         return "committed locally (this clone has no GitHub remote)"
     if result == "offline" and LOGIN_REFUSED:
-        return f"committed locally; {NO_LOGIN_FIX}, then `hq sync`."
+        return f"committed locally; {LOGIN_REFUSED[-1]}, then `hq sync`."
     if result == "offline":
         return ("committed locally; GitHub is not reachable from here (offline or sandboxed). "
                 "It goes up with the next hq command that has network, or run `hq sync`.")
@@ -1907,7 +1917,7 @@ def cmd_context(ctx, a):
         if n:
             extra.append(f"{n} local HQ commit(s) not on GitHub yet: `hq sync`")
         if pulled == "offline":
-            extra.append(f"this is the local copy: {NO_LOGIN_FIX}" if LOGIN_REFUSED
+            extra.append(f"this is the local copy: {LOGIN_REFUSED[-1]}" if LOGIN_REFUSED
                          else "could not reach GitHub; this is the local copy")
         if extra:
             print("\n" + "\n".join("hq: " + e for e in extra))
@@ -2354,7 +2364,7 @@ def cmd_doctor(ctx, a):
         r = git(ctx, "ls-remote", "--heads", "origin", "main", timeout=15)
         err = (r.stderr or "").strip()
         line(r.returncode == 0, "GitHub reachable with these credentials",
-             NO_LOGIN_FIX.replace("`", "") if NO_LOGIN.search(err) else err[:200] or "check gh auth status")
+             (login_trouble(err) or "").replace("`", "") or err[:200] or "check gh auth status")
     n = unpushed_count(ctx)
     line(n == 0, f"{n} local commit(s) not pushed", "hq sync")
     line(not in_rebase(ctx), "no rebase in progress", f"cd {ctx.root} && git status")

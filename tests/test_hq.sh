@@ -516,7 +516,11 @@ out=$(GIT_SAYS="$nologin" PATH="$T/gitsays:$PATH" ddoc)
 check "doctor names the same fix" '[[ "$out" == *"FIX  GitHub reachable with these credentials"* && "$out" == *"gh auth setup-git"* ]]'
 out=$(GIT_SAYS="fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com" PATH="$T/gitsays:$PATH" A log progress work/app "Logged offline" -m x -s cursor --anyway 2>&1)
 check "a machine that is offline is still told that" '[[ "$out" == *"offline or sandboxed"* && "$out" != *"login"* ]]'
-out=$(A sync 2>&1); check "both updates go up once git gets through" '[[ "$out" == *"pushed to GitHub"* ]] && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'
+nokey="git@github.com: Permission denied (publickey).
+fatal: Could not read from remote repository."
+out=$(GIT_SAYS="$nokey" PATH="$T/gitsays:$PATH" A log progress work/app "Logged where the SSH key is not accepted" -m x -s cursor --anyway 2>&1); out2=$(GIT_SAYS="$nokey" PATH="$T/gitsays:$PATH" ddoc)
+check "an SSH key GitHub does not accept: hq says that, with a fix for SSH" '[[ "$out" == *"did not accept this machine'"'"'s SSH key"* && "$out" != *"offline"* && "$out" != *"gh auth setup-git"* && "$out2" == *"-> GitHub did not accept this machine'"'"'s SSH key"* ]]'
+out=$(A sync 2>&1); check "the updates go up once git gets through" '[[ "$out" == *"pushed to GitHub"* ]] && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'
 tty_run() {  # run a command with a terminal as its stdin; exit 3 where there is no terminal to be had
   "$PY" - "$@" <<'EOF'
 import os, pty, select, sys
