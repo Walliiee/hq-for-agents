@@ -356,6 +356,8 @@ check "install.sh writes the machine identity" 'grep -q "^HQ_WHO=alex$" "$H/.con
 check "a Claude login rule names the account" 'grep -q "HQ_CLAUDE_ACCOUNTS=\"~/.claude=work\"" "$H/.config/hq/env"'
 check "install.sh adds the HQ section to Codex" 'grep -q "hq:begin" "$H/.codex/AGENTS.md" && grep -q "progress store" "$H/.codex/AGENTS.md"'
 check "install.sh links hq" '[ -L "$H/.local/bin/hq" ]'
+check "the check install.sh ends with comes after the first sync, and asks for nothing" '! grep -q "^FIX" "$T/install.out" && grep -q "^ok   repo list for snapshots" "$T/install.out" && grep -q "^doctor: all good$" "$T/install.out"'
+check "still by hand: the skill for the tools that lack it, and nothing for a tool this machine does not have" 'grep -q "^  Skills: install the hq skill for Claude Code (~/.claude), Codex " "$T/install.out" && grep -q "^  Codex: approve" "$T/install.out" && ! grep -q "^  Cursor:" "$T/install.out"'
 echo "HQ_SNAPSHOT_SKIP=mine/*" >> "$H/.config/hq/env"
 inst --no-tools
 check "a rerun keeps lines it does not manage" 'grep -q "^HQ_SNAPSHOT_SKIP=mine/\*$" "$H/.config/hq/env" && [ "$(grep -c "^HQ_WHO=" "$H/.config/hq/env")" = 1 ]'
@@ -492,6 +494,58 @@ pinst "$T/P" "https://github.com/acme/public-hq.git" "$T/phome" --sync 5; rc=$?
 check "a public remote is not synced" '[ "$rc" = 0 ] && grep -q "NOT SYNCED: .* is a public repo" "$T/pinst.out" && [ -z "$(ls "$T/P/machines/" 2>/dev/null | grep pub)" ]'
 check "a public remote loses an old sync job" '[ ! -e "$T/phome/Library/LaunchAgents/local.hq.sync.plist" ] && grep -q "^bootout" "$T/launchctl.calls" && ! grep -q "^bootstrap" "$T/launchctl.calls"'
 
+echo "== a first check asks only for what needs a person"
+D="$T/dhome"; mkdir -p "$D/.claude/skills/hq"; echo '{}' > "$D/.claude/settings.json"; : > "$D/.claude/skills/hq/SKILL.md"
+dinst() { HOME="$D" HQ_CONFIG="$D/.config/hq/env" PATH="$D/.local/bin:$PATH" bash "$T/A/install.sh" --who alex --machine dbox "$@" >"$T/dinst.out" 2>&1; }
+ddoc() { HOME="$D" HQ_CONFIG="$D/.config/hq/env" PATH="$D/.local/bin:$PATH" "$PY" "$T/A/bin/hq" doctor 2>&1; }
+dinst; rc=$?
+check "one Claude Code account needs no name" '[ "$rc" = 0 ] && grep -q "^ok   Claude Code (~/.claude) writes as claude-code$" "$T/dinst.out" && ! grep -q "^FIX" "$T/dinst.out" && grep -q "^doctor: all good$" "$T/dinst.out"'
+check "with nothing left by hand, install.sh does not say there is" '! grep -q "Still by hand" "$T/dinst.out"'
+mkdir -p "$D/.claude-two"; echo '{}' > "$D/.claude-two/settings.json"; out=$(ddoc); rm -r "$D/.claude-two"
+check "with two accounts, the one without a name still needs one" '[[ "$out" == *"FIX  Claude Code (~/.claude) writes as claude-code"* && "$out" == *"ok   Claude Code (~/.claude-two) writes as claude-two"* ]]'
+mkdir -p "$T/elsewhere"; out=$(HQ_CLAUDE_ACCOUNTS="$T/elsewhere=other" ddoc)
+check "an account named in the config counts as the second one, wherever its folder is" '[[ "$out" == *"FIX  Claude Code (~/.claude) writes as claude-code"* ]]'
+git -C "$T/A" config --local --unset merge.hq.driver; rm "$D/.config/hq/repos"; out=$(ddoc); rc=$?
+check "what the next hq command sets up by itself is information, not something to fix" '[ "$rc" = 0 ] && [[ "$out" == *"--   merge driver for generated blocks: "* && "$out" == *"--   repo list for snapshots: "* && "$out" != *FIX* && "$out" == *"doctor: all good"* ]]'
+# a git that cannot get through to the remote, with the words in GIT_SAYS
+mkdir -p "$T/gitsays"; printf '%s\n' '#!/bin/sh' 'for a in "$@"; do case "$a" in ls-remote|pull|push|fetch) echo "$GIT_SAYS" >&2; exit 128 ;; esac; done' "exec \"$(command -v git)\" \"\$@\"" > "$T/gitsays/git"; chmod +x "$T/gitsays/git"
+nologin="fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+out=$(GIT_SAYS="$nologin" PATH="$T/gitsays:$PATH" A log progress work/app "Logged where git has no login" -m x -s cursor --anyway 2>&1)
+check "git without a login for the remote: hq says so, and not that the machine is offline" '[[ "$out" == *"git has no working login"* && "$out" == *"gh auth setup-git"* && "$out" != *"offline"* ]]'
+out=$(GIT_SAYS="$nologin" PATH="$T/gitsays:$PATH" ddoc)
+check "doctor names the same fix" '[[ "$out" == *"FIX  GitHub reachable with these credentials"* && "$out" == *"gh auth setup-git"* ]]'
+out=$(GIT_SAYS="fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com" PATH="$T/gitsays:$PATH" A log progress work/app "Logged offline" -m x -s cursor --anyway 2>&1)
+check "a machine that is offline is still told that" '[[ "$out" == *"offline or sandboxed"* && "$out" != *"login"* ]]'
+out=$(A sync 2>&1); check "both updates go up once git gets through" '[[ "$out" == *"pushed to GitHub"* ]] && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'
+tty_run() {  # run a command with a terminal as its stdin; exit 3 where there is no terminal to be had
+  "$PY" - "$@" <<'EOF'
+import os, pty, select, sys
+try:
+    pid, fd = pty.fork()
+except OSError:
+    sys.exit(3)
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+out = b""
+while True:
+    if not select.select([fd], [], [], 30)[0]:
+        os.kill(pid, 9)
+        break
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    out += data
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode("utf-8", "replace").replace("\r\n", "\n"))
+EOF
+}
+if out=$(HQ_DIR="$T/A" HQ_MACHINE=mba tty_run "$PY" "$T/A/bin/hq" whoami 2>&1); then
+  check "typed at a terminal, whoami says a person is writing" '[[ "$out" == *"agent    alex-human@mba"* && "$out" == *"surface  human (a person, by hand)"* ]]'
+else SKIP=$((SKIP+1)); echo "  skip whoami at a terminal (no terminal to be had here)"; fi
+
 echo "== setup.sh: one command per machine"
 if [ "$TEMPLATE" = 1 ]; then
 # stand-ins: gh serves bare repos from a folder (a file named PUBLIC in one makes it public), claude records its
@@ -541,6 +595,7 @@ check "first machine: hq init ran as this machine and reached the repo" 'git --g
 check "first machine: install.sh connected it" 'grep -q "^HQ_MACHINE=one$" "$T/s1/.config/hq/env" && [ "$T/s1/.local/bin/hq" -ef "$T/s1/hq/bin/hq" ] && grep -q "hq:begin" "$T/s1/.codex/AGENTS.md"'
 check "no word about an older engine when the HQ has this one" '! grep -q "older than this setup.sh" "$T/setup.out"'
 check "the check install.sh ends with already sees the skills setup.sh installed" 'grep -q "^ok   hq skill for Codex" "$T/setup.out" && grep -q "^ok   hq skill for Claude Code (~/.claude)" "$T/setup.out"'
+check "install.sh does not ask for a skill that setup.sh has installed" '! grep -q "Skills:" "$T/setup.out"'
 check "the skill is linked for Codex, and a skill that is already there is left alone" '[ "$T/s1/.codex/skills/hq" -ef "$T/s1/hq/skills/hq" ] && [ ! -L "$T/s1/.hermes/skills/hq" ] && [ "$(ls -A "$T/s1/.hermes/skills/hq")" = SKILL.md ] && [ "$(cat "$T/s1/.hermes/skills/hq/SKILL.md")" = mine ]'
 check "a marketplace of that name that an account already has is not pointed somewhere else" '! grep -q "^$T/s1/.claude-work plugin marketplace add" "$G/claude.calls"'
 check "the Claude Code plugin is installed from the clone, for each account" 'grep -q "^default plugin marketplace add $T/s1/hq$" "$G/claude.calls" && grep -q "^default plugin install hq@hq-for-agents$" "$G/claude.calls" && grep -q "^$T/s1/.claude-work plugin install hq@hq-for-agents$" "$G/claude.calls"'
@@ -550,6 +605,8 @@ mkdir -p "$T/s2/.codex"; setup "$T/s2" --machine two --no-skill; rc=$?
 check "another machine: the same command clones the HQ that exists and connects the machine" '[ "$rc" = 0 ] && grep -q "found your HQ: alex/hq" "$T/setup.out" && [ "$(grep -c "^repo create" "$G/calls")" = 1 ] && grep -q "^HQ_MACHINE=two$" "$T/s2/.config/hq/env" && [ "$(git -C "$T/s2/hq" log --format=%s | grep -c "^hq: init")" = 1 ]'
 check "another machine: its first sync reaches the repo" 'git --git-dir="$G/alex/hq.git" cat-file -e HEAD:machines/alex-two.json'
 check "--no-skill installs no skill" '[ ! -e "$T/s2/.codex/skills/hq" ] && [ ! -L "$T/s2/.codex/skills/hq" ]'
+mkdir -p "$T/s8/.claude"; echo '{}' > "$T/s8/.claude/settings.json"; setup "$T/s8" --machine eight; rc=$?
+check "a fresh machine set up with the one command ends with nothing to fix and nothing left by hand" '[ "$rc" = 0 ] && ! grep -q "^FIX" "$T/setup.out" && grep -q "^doctor: all good$" "$T/setup.out" && ! grep -q "Still by hand" "$T/setup.out"'
 mkdir -p "$T/s3/hq/companies"; setup "$T/s3" --machine three; rc=$?
 check "a folder that is something else stops setup.sh, untouched" '[ "$rc" = 1 ] && grep -q "exists and is not an HQ" "$T/setup.out" && [ "$(ls -A "$T/s3/hq")" = companies ] && [ ! -e "$T/s3/.config" ]'
 setup "$T/s3" --machine three --dir "$T/s3/my-hq"; rc=$?

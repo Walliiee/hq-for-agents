@@ -31,7 +31,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 
 TYPES = ("progress", "done", "decision", "blocker", "handoff", "learning", "idea")
 STATUSES = ("active", "waiting", "paused", "done", "idea", "dropped")
@@ -501,6 +501,20 @@ NET_ERR = re.compile(r"Could not resolve host|unable to access|Operation not per
                      r"|Permission denied|SSL|proxy|Could not read from remote", re.I)
 
 
+# git reached the remote and had no login to offer, or one that was refused: the machine is online
+NO_LOGIN = re.compile(r"could not read (Username|Password)|Authentication failed", re.I)
+NO_LOGIN_FIX = ("git has no working login for GitHub on this machine (the network is fine). "
+                "If you use gh: `gh auth setup-git`")
+LOGIN_REFUSED = []  # non-empty once a pull or push in this run failed that way
+
+
+def unreachable(out):
+    """What pull and push answer when they did not get through. Why is kept for the message."""
+    if NO_LOGIN.search(out):
+        LOGIN_REFUSED.append(True)
+    return "offline"
+
+
 def run(cmd, cwd=None, timeout=60, check=False, stdin=None):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C", GIT_MERGE_AUTOEDIT="no", GIT_EDITOR="true")
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=10")
@@ -605,7 +619,7 @@ def pull(ctx, timeout=30):
         git(ctx, "rebase", "--abort")
         return "conflict:" + (", ".join(files) or "unknown files")
     if r.returncode == 124 or NET_ERR.search(out):
-        return "offline"
+        return unreachable(out)
     return "error:" + (out.strip().splitlines() or [""])[-1]
 
 
@@ -681,7 +695,7 @@ def push(ctx, timeout=45):
             rebuild_commit(ctx)
             continue
         if r.returncode == 124 or NET_ERR.search(out):
-            return "offline"
+            return unreachable(out)
         return "error:" + (out.strip().splitlines() or [""])[-1]
     return "error:GitHub kept rejecting the push"
 
@@ -705,6 +719,8 @@ def say_push(result):
                 f"{VERSION}. Take a newer engine (`hq upgrade`), then run `hq sync`.")
     if result == "no-remote":
         return "committed locally (this clone has no GitHub remote)"
+    if result == "offline" and LOGIN_REFUSED:
+        return f"committed locally; {NO_LOGIN_FIX}, then `hq sync`."
     if result == "offline":
         return ("committed locally; GitHub is not reachable from here (offline or sandboxed). "
                 "It goes up with the next hq command that has network, or run `hq sync`.")
@@ -1891,7 +1907,8 @@ def cmd_context(ctx, a):
         if n:
             extra.append(f"{n} local HQ commit(s) not on GitHub yet: `hq sync`")
         if pulled == "offline":
-            extra.append("could not reach GitHub; this is the local copy")
+            extra.append(f"this is the local copy: {NO_LOGIN_FIX}" if LOGIN_REFUSED
+                         else "could not reach GitHub; this is the local copy")
         if extra:
             print("\n" + "\n".join("hq: " + e for e in extra))
 
@@ -2158,6 +2175,8 @@ def cmd_config(ctx, a):
 
 
 def cmd_whoami(ctx, a):
+    if not ctx.surface and not ctx.surface_error and sys.stdin is not None and sys.stdin.isatty():
+        ctx.surface = "human"  # what a write typed here is recorded as (require_surface)
     print(f"agent    {ctx.agent}" + ("  (tool guessed from the environment)" if ctx.surface and ctx.surface_guessed else ""))
     tool = ctx.surface_error or (surface_label(ctx.surface) if ctx.surface else "unknown: pass -s <tool>")
     print(f"who      {ctx.who}\nmachine  {ctx.machine}\nsurface  {ctx.surface or '-'} ({tool})")
@@ -2297,6 +2316,10 @@ def cmd_doctor(ctx, a):
         ok = ok and good
         print(f"{'ok ' if good else 'FIX'}  {text}" + (f"\n     -> {fix}" if fix and not good else ""))
 
+    def later(there, name, when, where=""):
+        """Something hq sets up by itself the next time it runs: information until then, never a FIX."""
+        print(f"ok   {name}{where}" if there else f"--   {name}: not there yet ({when})")
+
     line(sys.version_info >= (3, 9), f"python {sys.version.split()[0]}", "install Python 3.9+")
     want = engine_min(ctx)
     line(not engine_too_old(ctx), f"engine {VERSION}" + (f" (this HQ needs >= {want})" if want else ""),
@@ -2314,7 +2337,7 @@ def cmd_doctor(ctx, a):
     email = git(ctx, "config", "user.email").stdout.strip()
     line(bool(email), f"commit identity {email or 'missing'}", "run ~/hq/install.sh (it sets the repo's git identity)")
     drv = git(ctx, "config", "--get", "merge.hq.driver").stdout.strip()
-    line(bool(drv), "merge driver for generated blocks", "run any hq write command once, or install.sh")
+    later(bool(drv), "merge driver for generated blocks", "the next hq command that writes sets it")
     found = shutil.which("hq")
     mine = ctx.root / "bin" / "hq"
     spot = Path.home() / ".local" / "bin" / "hq"  # where install.sh links
@@ -2329,11 +2352,14 @@ def cmd_doctor(ctx, a):
              f"ln -sf {tilde(mine)} ~/.local/bin/hq and make sure ~/.local/bin is on PATH")
     if remote:
         r = git(ctx, "ls-remote", "--heads", "origin", "main", timeout=15)
-        line(r.returncode == 0, "GitHub reachable with these credentials", (r.stderr or "").strip()[:200] or "check gh auth status")
+        err = (r.stderr or "").strip()
+        line(r.returncode == 0, "GitHub reachable with these credentials",
+             NO_LOGIN_FIX.replace("`", "") if NO_LOGIN.search(err) else err[:200] or "check gh auth status")
     n = unpushed_count(ctx)
     line(n == 0, f"{n} local commit(s) not pushed", "hq sync")
     line(not in_rebase(ctx), "no rebase in progress", f"cd {ctx.root} && git status")
-    line(ctx.repos_file.exists(), f"repo list for snapshots ({ctx.repos_file})", "hq snapshot --discover")
+    later(ctx.repos_file.exists(), "repo list for snapshots",
+          "the next hq sync makes it; hq snapshot --discover makes it now", f" ({ctx.repos_file})")
 
     def knows(f, label):
         state = hq_section(f)
@@ -2355,10 +2381,13 @@ def cmd_doctor(ctx, a):
     claude_dirs = [d for d in [home / ".claude", *sorted(home.glob(".claude-*"))]
                    if d.is_dir() and not d.name.endswith((".hq-backup", ".json", ".lock"))
                    and ((d / "settings.json").exists() or (d / "projects").is_dir() or (d / ".claude.json").exists())]
+    # one account has nothing to be told apart from; a name matters from the second one on, wherever its folder is
+    found = {os.path.realpath(str(d)) for d in claude_dirs}
+    only_account = len(claude_dirs) == 1 and not any(os.path.isdir(d) for d in set(ctx.claude_accounts) - found)
     for d in claude_dirs:
         s = claude_surface(d, ctx.claude_accounts)
         knows(d / "CLAUDE.md", f"Claude Code ({tilde(d)})")
-        line(s != "claude-code", f"Claude Code ({tilde(d)}) writes as {s}",
+        line(s != "claude-code" or only_account, f"Claude Code ({tilde(d)}) writes as {s}",
              f"tell HQ which account {tilde(d)} is: ~/hq/install.sh --claude-account {tilde(d)}=<name>")
         skills.append((has_skill(d / "skills", d / "plugins" / "cache"), f"Claude Code ({tilde(d)})"))
     for folder, f, label in ((".codex", "AGENTS.md", "Codex"), (".gemini", "GEMINI.md", "Antigravity / Gemini CLI"),
