@@ -31,7 +31,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 
 TYPES = ("progress", "done", "decision", "blocker", "handoff", "learning", "idea")
 STATUSES = ("active", "waiting", "paused", "done", "idea", "dropped")
@@ -549,11 +549,19 @@ class NotWritable(Exception):
 
 
 class Lock:
+    """One hq at a time in a clone. The command that holds the lock can take it again: a write command holds
+    it while it checks the pages, and transact takes it inside that."""
+    held = {}  # lock file -> [the open file, how many times this process took it]
+
     def __init__(self, ctx, wait=60):
         self.path = ctx.root / ".git" / "hq.lock"
         self.wait = wait
 
     def __enter__(self):
+        mine = Lock.held.get(str(self.path))
+        if mine:
+            mine[1] += 1
+            return self
         try:
             self.fd = open(self.path, "w")
         except OSError as e:
@@ -562,6 +570,7 @@ class Lock:
         while True:
             try:
                 fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                Lock.held[str(self.path)] = [self.fd, 1]
                 return self
             except BlockingIOError:
                 if time.time() > deadline:
@@ -570,10 +579,15 @@ class Lock:
                 time.sleep(0.2)
 
     def __exit__(self, *exc):
+        mine = Lock.held[str(self.path)]
+        mine[1] -= 1
+        if mine[1]:
+            return
+        del Lock.held[str(self.path)]
         try:
-            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            fcntl.flock(mine[0], fcntl.LOCK_UN)
         finally:
-            self.fd.close()
+            mine[0].close()
 
 
 def ensure_repo(ctx, write=True):
@@ -753,6 +767,18 @@ class Page:
         self.summary = self.meta.get("summary") or ""
 
 
+def page_at(ctx, path):
+    """The page at path, or None when it is gone. Another hq that is in the middle of a pull in this clone takes
+    a file out of the working tree and puts it back a moment later, so a page that was just listed gets a
+    second look before it is left out. (A read takes no lock; a write checks its pages under it.)"""
+    for _ in range(40):
+        try:
+            return Page(ctx, path)
+        except FileNotFoundError:
+            time.sleep(0.025)
+    return None
+
+
 def first_heading(body):
     m = re.search(r"^# (.+)$", body, re.M)
     return m.group(1).strip() if m else ""
@@ -796,7 +822,9 @@ def load_areas(ctx):
     if base.is_dir():
         for d in sorted(base.iterdir()):
             if d.is_dir() and (d / "README.md").is_file() and not d.name.startswith((".", "_")):
-                p = Page(ctx, d / "README.md")
+                p = page_at(ctx, d / "README.md")
+                if p is None:
+                    continue
                 p.slug = d.name
                 try:
                     p.order = int(p.meta.get("order", 50))
@@ -814,10 +842,12 @@ def load_projects(ctx):
             if item.name.startswith((".", "_")) or item.name == "README.md":
                 continue
             if item.is_file() and item.suffix == ".md":
-                p, s = Page(ctx, item), item.stem
+                p, s = page_at(ctx, item), item.stem
             elif item.is_dir() and (item / "README.md").is_file():
-                p, s = Page(ctx, item / "README.md"), item.name
+                p, s = page_at(ctx, item / "README.md"), item.name
             else:
+                continue
+            if p is None:
                 continue
             p.slug, p.area = s, a.slug
             p.key = f"{a.slug}/{s}"
@@ -845,8 +875,8 @@ def load_pages(ctx, folder):
     base = ctx.root / folder
     if not base.is_dir():
         return []
-    return sorted((Page(ctx, p) for p in base.glob("*.md") if p.name != "README.md" and not p.name.startswith(".")),
-                  key=lambda p: p.title.lower())
+    pages = (page_at(ctx, p) for p in base.glob("*.md") if p.name != "README.md" and not p.name.startswith("."))
+    return sorted((p for p in pages if p is not None), key=lambda p: p.title.lower())
 
 
 def load_messages(ctx, include_done=False):
@@ -856,7 +886,9 @@ def load_messages(ctx, include_done=False):
         for p in sorted(base.rglob("*.md")):
             if p.name == "README.md" or (not include_done and "done" in p.relative_to(base).parts[:-1]):
                 continue
-            m = Page(ctx, p)
+            m = page_at(ctx, p)
+            if m is None:
+                continue
             m.date = parse_date(m.meta.get("date"))
             m.status = m.meta.get("status", "open")
             out.append(m)
@@ -1573,8 +1605,28 @@ def transact(ctx, mutate, message, do_snapshot=True, do_push=True, do_commit=Tru
                 return "local" if committed else "nothing"
             return sync_remote(ctx, committed)
     except (NotWritable, PermissionError) as e:
-        die(f"cannot write to {ctx.root} from here ({e}). If this is a sandbox (Codex), approve running `hq` "
-            "outside it (choose always), or rerun with --print and hand the update to a person or another agent.")
+        cannot_write(ctx, e)
+
+
+def cannot_write(ctx, e):
+    die(f"cannot write to {ctx.root} from here ({e}). If this is a sandbox (Codex), approve running `hq` "
+        "outside it (choose always), or rerun with --print and hand the update to a person or another agent.")
+
+
+def checks_pages(cmd):
+    """For a command that reads pages and then writes: both under one lock. Another hq in this clone may be in
+    the middle of a pull, which takes pages out of the working tree for a moment; a command that looked at
+    that moment would refuse a good target, or stop with a missing file. It waits for the pull instead."""
+    def under_lock(ctx, a, *more):
+        if getattr(a, "print", False):  # nothing is written, so a sandbox that cannot take the lock still gets its text
+            return cmd(ctx, a, *more)
+        try:
+            ensure_repo(ctx, write=False)
+            with Lock(ctx):
+                return cmd(ctx, a, *more)
+        except NotWritable as e:
+            cannot_write(ctx, e)
+    return under_lock
 
 
 # ---------------------------------------------------------------- commands
@@ -1611,6 +1663,12 @@ def cmd_log(ctx, a):
         die(f"type must be one of {', '.join(TYPES)}" + (f" (did you mean {hint[0]}?)" if hint else ""))
     if a.status and a.status not in STATUSES:
         die(f"status must be one of {', '.join(STATUSES)}")
+    body = sys.stdin.read() if a.message == "-" else (a.message or "")  # read before the lock: it can take a while
+    log_update(ctx, a, relayed_by, body)
+
+
+@checks_pages
+def log_update(ctx, a, relayed_by, body):
     ensure_repo(ctx, write=False)
     area, proj = resolve_target(ctx, a.target, allow_new=a.new)
     key = f"{area}/{proj}" if proj else area
@@ -1618,7 +1676,6 @@ def cmd_log(ctx, a):
     if page is not None and page.archived:
         die(f"{key} is archived in HQ ({page.archived}). Log to another project in {area} (`hq context {area}` "
             f"lists them), or bring it back with `hq set {key} archived=`.")
-    body = sys.stdin.read() if a.message == "-" else (a.message or "")
     title = one_line(a.title)
     if len(title) > 140:
         title = trunc(title, 140)
@@ -1676,6 +1733,7 @@ def cmd_log(ctx, a):
     print(f"logged {ctx.rel(path)} as {ctx.agent}{' via ' + relayed_by if relayed_by else ''}: {say_push(res)}")
 
 
+@checks_pages
 def cmd_new(ctx, a):
     require_surface(ctx)
     ensure_repo(ctx, write=False)
@@ -1724,6 +1782,7 @@ def cmd_new(ctx, a):
     print(f"created {ctx.rel(page)}: {say_push(res)}")
 
 
+@checks_pages
 def cmd_set(ctx, a):
     require_surface(ctx)
     ensure_repo(ctx, write=False)
@@ -1753,6 +1812,7 @@ def cmd_set(ctx, a):
     print(f"updated {ctx.rel(page)}: {say_push(res)}")
 
 
+@checks_pages
 def cmd_save(ctx, a):
     require_surface(ctx)
     ensure_repo(ctx, write=False)
@@ -1976,6 +2036,7 @@ def cmd_inbox(ctx, a):
     print("\nClose one with: hq ack <path> [-m \"<reply>\"]")
 
 
+@checks_pages
 def cmd_ack(ctx, a):
     require_surface(ctx)
     ensure_repo(ctx, write=False)

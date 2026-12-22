@@ -274,6 +274,39 @@ check "no markers on remote after race" '! git -C "$T/A" grep -q -e "^<<<<<<< " 
 check "A and B fully pushed" '[ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ] && [ "$(git -C "$T/B" rev-list --count origin/main..main)" = 0 ]'
 check "remote now.md current" 'git -C "$T/A" show origin/main:now.md | diff -q - "$T/A/now.md" >/dev/null'
 
+echo "== a command that starts while another hq in the same clone is in the middle of a pull"
+# what a pull does for a moment: it holds the lock, and a page is out of the working tree
+"$PY" - "$T/B" <<'EOF' &
+import fcntl, os, sys, time
+root = sys.argv[1]
+lock = open(os.path.join(root, ".git", "hq.lock"), "w"); fcntl.flock(lock, fcntl.LOCK_EX)
+page = os.path.join(root, "areas", "work", "README.md"); os.rename(page, page + ".away")
+open(os.path.join(root, ".git", "midpull"), "w").close()
+time.sleep(2)
+os.rename(page + ".away", page); os.remove(os.path.join(root, ".git", "midpull"))
+EOF
+n=0; while [ ! -e "$T/B/.git/midpull" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n+1)); done
+out=$(B log progress work/site "Logged during a pull" -m x -s codex --anyway 2>&1); wait
+check "a write waits for the pull and goes through" '[[ "$out" == *"pushed to GitHub"* ]] && git -C "$T/B" ls-tree -r --name-only origin/main updates | grep -q logged-during-a-pull'
+# A read takes no lock. A page that was listed and is out of the working tree a moment later gets a second look.
+out=$(HQ_DIR="$T/B" HQ_MACHINE=mmini "$PY" - "$T/B/bin/hq" <<'EOF' 2>&1
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("hq_engine", sys.argv[1])
+hq = importlib.util.module_from_spec(importlib.util.spec_from_loader("hq_engine", loader)); loader.exec_module(hq)
+ctx, real, away = hq.Ctx(), hq.read, {"looks": 3}
+def read(p):  # the page is away for the first looks, as during a pull
+    if str(p).endswith("areas/work/README.md") and away["looks"]:
+        away["looks"] -= 1
+        raise FileNotFoundError(2, "No such file or directory", str(p))
+    return real(p)
+hq.read = read
+print("areas: " + ",".join(a.slug for a in hq.load_areas(ctx)))
+away["looks"] = 10 ** 9  # and a page that does not come back is left out
+print("without: " + ",".join(a.slug for a in hq.load_areas(ctx)) + ".")
+EOF
+)
+check "a read looks again for a page that is away for a moment, and leaves out one that is gone" '[[ "$out" == *"areas: "*work* && "$out" == *"without: "*"."* && "$out" != *"without: "*work* && "$out" != *Traceback* ]]'
+
 echo "== who wrote what, small updates, archived projects, private repos"
 out=$(A log progress work/app "No tool given" -m x </dev/null 2>&1); check "write without a known tool is refused" '[[ "$out" == *"could not tell which tool"* ]]'
 out=$(A log progress work/app "Bad tool" -m x -s notatool </dev/null 2>&1); check "unknown tool is refused" '[[ "$out" == *"unknown tool"* ]]'
