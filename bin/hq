@@ -2392,13 +2392,16 @@ def cmd_doctor(ctx, a):
                    if d.is_dir() and not d.name.endswith((".hq-backup", ".json", ".lock"))
                    and ((d / "settings.json").exists() or (d / "projects").is_dir() or (d / ".claude.json").exists())]
     # one account has nothing to be told apart from; a name matters from the second one on, wherever its folder is
-    found = {os.path.realpath(str(d)) for d in claude_dirs}
-    only_account = len(claude_dirs) == 1 and not any(os.path.isdir(d) for d in set(ctx.claude_accounts) - found)
+    # account folders named in the config that are on this machine under another name than ~/.claude*
+    named = sorted(Path(d) for d in set(ctx.claude_accounts) - {os.path.realpath(str(d)) for d in claude_dirs} if os.path.isdir(d))
+    only_account = len(claude_dirs) == 1 and not named
     for d in claude_dirs:
         s = claude_surface(d, ctx.claude_accounts)
         knows(d / "CLAUDE.md", f"Claude Code ({tilde(d)})")
         line(s != "claude-code" or only_account, f"Claude Code ({tilde(d)}) writes as {s}",
              f"tell HQ which account {tilde(d)} is: ~/hq/install.sh --claude-account {tilde(d)}=<name>")
+        skills.append((has_skill(d / "skills", d / "plugins" / "cache"), f"Claude Code ({tilde(d)})"))
+    for d in named:  # install.sh does not write there; the skill is still worth a line
         skills.append((has_skill(d / "skills", d / "plugins" / "cache"), f"Claude Code ({tilde(d)})"))
     for folder, f, label in ((".codex", "AGENTS.md", "Codex"), (".gemini", "GEMINI.md", "Antigravity / Gemini CLI"),
                              (".hermes", "SOUL.md", "Hermes"), (".openclaw/workspace", "AGENTS.md", "OpenClaw")):

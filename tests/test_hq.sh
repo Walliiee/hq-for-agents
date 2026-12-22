@@ -505,6 +505,10 @@ mkdir -p "$D/.claude-two"; echo '{}' > "$D/.claude-two/settings.json"; out=$(ddo
 check "with two accounts, the one without a name still needs one" '[[ "$out" == *"FIX  Claude Code (~/.claude) writes as claude-code"* && "$out" == *"ok   Claude Code (~/.claude-two) writes as claude-two"* ]]'
 mkdir -p "$T/elsewhere"; out=$(HQ_CLAUDE_ACCOUNTS="$T/elsewhere=other" ddoc)
 check "an account named in the config counts as the second one, wherever its folder is" '[[ "$out" == *"FIX  Claude Code (~/.claude) writes as claude-code"* ]]'
+HQ_CLAUDE_ACCOUNTS="$T/elsewhere=other" dinst; E="$(cd "$T/elsewhere" && pwd -P)"
+check "the skill is asked for in an account folder named in the config too" '[[ "$out" == *"--   hq skill for Claude Code ($E): not installed"* ]] && grep -q "^  Skills: install the hq skill for Claude Code ($E) " "$T/dinst.out"'
+mkdir -p "$T/elsewhere/skills/hq"; : > "$T/elsewhere/skills/hq/SKILL.md"; out=$(HQ_CLAUDE_ACCOUNTS="$T/elsewhere=other" ddoc)
+check "and found there once it is installed" '[[ "$out" == *"ok   hq skill for Claude Code ($E)"* ]]'
 git -C "$T/A" config --local --unset merge.hq.driver; rm "$D/.config/hq/repos"; out=$(ddoc); rc=$?
 check "what the next hq command sets up by itself is information, not something to fix" '[ "$rc" = 0 ] && [[ "$out" == *"--   merge driver for generated blocks: "* && "$out" == *"--   repo list for snapshots: "* && "$out" != *FIX* && "$out" == *"doctor: all good"* ]]'
 # a git that cannot get through to the remote, with the words in GIT_SAYS
