@@ -357,7 +357,7 @@ check "a Claude login rule names the account" 'grep -q "HQ_CLAUDE_ACCOUNTS=\"~/.
 check "install.sh adds the HQ section to Codex" 'grep -q "hq:begin" "$H/.codex/AGENTS.md" && grep -q "progress store" "$H/.codex/AGENTS.md"'
 check "install.sh links hq" '[ -L "$H/.local/bin/hq" ]'
 check "the check install.sh ends with comes after the first sync, and asks for nothing" '! grep -q "^FIX" "$T/install.out" && grep -q "^ok   repo list for snapshots" "$T/install.out" && grep -q "^doctor: all good$" "$T/install.out"'
-check "still by hand: the skill for the tools that lack it, and nothing for a tool this machine does not have" 'grep -q "^  Skills: install the hq skill for Claude Code (~/.claude), Codex " "$T/install.out" && grep -q "^  Codex: approve" "$T/install.out" && ! grep -q "^  Cursor:" "$T/install.out"'
+check "by hand: the skill for the tools that lack it, and nothing for a tool this machine does not have" 'grep -q "^  Skills: install the hq skill for Claude Code (~/.claude), Codex " "$T/install.out" && grep -q "^  Codex, the first time it runs hq: approve" "$T/install.out" && ! grep -q "^  Cursor" "$T/install.out"'
 echo "HQ_SNAPSHOT_SKIP=mine/*" >> "$H/.config/hq/env"
 inst --no-tools
 check "a rerun keeps lines it does not manage" 'grep -q "^HQ_SNAPSHOT_SKIP=mine/\*$" "$H/.config/hq/env" && [ "$(grep -c "^HQ_WHO=" "$H/.config/hq/env")" = 1 ]'
@@ -500,7 +500,7 @@ dinst() { HOME="$D" HQ_CONFIG="$D/.config/hq/env" PATH="$D/.local/bin:$PATH" bas
 ddoc() { HOME="$D" HQ_CONFIG="$D/.config/hq/env" PATH="$D/.local/bin:$PATH" "$PY" "$T/A/bin/hq" doctor 2>&1; }
 dinst; rc=$?
 check "one Claude Code account needs no name" '[ "$rc" = 0 ] && grep -q "^ok   Claude Code (~/.claude) writes as claude-code$" "$T/dinst.out" && ! grep -q "^FIX" "$T/dinst.out" && grep -q "^doctor: all good$" "$T/dinst.out"'
-check "with nothing left by hand, install.sh does not say there is" '! grep -q "Still by hand" "$T/dinst.out"'
+check "with nothing left by hand, install.sh does not say there is" '! grep -q "^By hand" "$T/dinst.out"'
 mkdir -p "$D/.claude-two"; echo '{}' > "$D/.claude-two/settings.json"; out=$(ddoc); rm -r "$D/.claude-two"
 check "with two accounts, the one without a name still needs one" '[[ "$out" == *"FIX  Claude Code (~/.claude) writes as claude-code"* && "$out" == *"ok   Claude Code (~/.claude-two) writes as claude-two"* ]]'
 mkdir -p "$T/elsewhere"; out=$(HQ_CLAUDE_ACCOUNTS="$T/elsewhere=other" ddoc)
@@ -614,7 +614,7 @@ check "another machine: the same command clones the HQ that exists and connects 
 check "another machine: its first sync reaches the repo" 'git --git-dir="$G/alex/hq.git" cat-file -e HEAD:machines/alex-two.json'
 check "--no-skill installs no skill" '[ ! -e "$T/s2/.codex/skills/hq" ] && [ ! -L "$T/s2/.codex/skills/hq" ]'
 mkdir -p "$T/s8/.claude"; echo '{}' > "$T/s8/.claude/settings.json"; setup "$T/s8" --machine eight; rc=$?
-check "a fresh machine set up with the one command ends with nothing to fix and nothing left by hand" '[ "$rc" = 0 ] && ! grep -q "^FIX" "$T/setup.out" && grep -q "^doctor: all good$" "$T/setup.out" && ! grep -q "Still by hand" "$T/setup.out"'
+check "a fresh machine set up with the one command ends with nothing to fix and nothing left by hand" '[ "$rc" = 0 ] && ! grep -q "^FIX" "$T/setup.out" && grep -q "^doctor: all good$" "$T/setup.out" && ! grep -q "^By hand" "$T/setup.out"'
 mkdir -p "$T/s3/hq/companies"; setup "$T/s3" --machine three; rc=$?
 check "a folder that is something else stops setup.sh, untouched" '[ "$rc" = 1 ] && grep -q "exists and is not an HQ" "$T/setup.out" && [ "$(ls -A "$T/s3/hq")" = companies ] && [ ! -e "$T/s3/.config" ]'
 setup "$T/s3" --machine three --dir "$T/s3/my-hq"; rc=$?

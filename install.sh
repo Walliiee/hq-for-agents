@@ -408,13 +408,14 @@ echo
 echo "HQ is connected on $MACHINE for $WHO."
 printf '  %s\n' "${CHANGED[@]:-nothing needed changing}"
 # Left to the person: only what this machine still needs. The check above names the tools without the skill.
+# Whether the Cursor and Codex steps were done cannot be seen from here, so those two lines say when they apply.
 by_hand=()
 noskill="$(printf '%s\n' "$doctor" | sed -n -E 's/^-- +hq skill for (.*): not installed.*$/\1/p' | paste -sd, - | sed 's/,/, /g')"
 [ -z "$noskill" ] || by_hand+=("Skills: install the hq skill for $noskill (README.md, 'Set it up', step 3).")
-[ ! -d "$HOME/.cursor" ] || by_hand+=("Cursor: paste the section from system/snippet.md into Settings > Rules > User Rules.")
-[ ! -d "$HOME/.codex" ] || by_hand+=("Codex: approve running hq outside the sandbox the first time, and choose always.")
+[ ! -d "$HOME/.cursor" ] || by_hand+=("Cursor, if you have not yet: paste the section from system/snippet.md into Settings > Rules > User Rules.")
+[ ! -d "$HOME/.codex" ] || by_hand+=("Codex, the first time it runs hq: approve running it outside the sandbox, and choose always.")
 if [ "${#by_hand[@]}" -gt 0 ]; then
   echo
-  echo "Still by hand (each step is in $HQ_DIR/system/connect.md):"
+  echo "By hand (each step is in $HQ_DIR/system/connect.md):"
   printf '  %s\n' "${by_hand[@]}"
 fi
