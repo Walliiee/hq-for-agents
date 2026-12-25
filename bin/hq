@@ -506,7 +506,8 @@ NO_LOGIN = re.compile(r"could not read (Username|Password)|Authentication failed
 NO_KEY = re.compile(r"Permission denied \(publickey", re.I)
 NO_WRITE = re.compile(r"write access to repository not granted|permission to \S+ denied to \S+", re.I)
 LOGIN_FIX = {
-    "https": "git has no working login for GitHub on this machine (the network is fine). If you use gh: `gh auth setup-git`",
+    "https": ("git has no working login for GitHub on this machine (the network is fine). "
+              "If you use gh, sign in with `gh auth login` unless already signed in, then run `gh auth setup-git`"),
     "ssh": ("GitHub did not accept this machine's SSH key (the network is fine). Load the key (`ssh-add`), "
             "or check it with `ssh -T git@github.com`"),
 }

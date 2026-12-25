@@ -548,9 +548,9 @@ check "what the next hq command sets up by itself is information, not something 
 mkdir -p "$T/gitsays"; printf '%s\n' '#!/bin/sh' 'for a in "$@"; do case "$a" in ls-remote|pull|push|fetch) echo "$GIT_SAYS" >&2; exit 128 ;; esac; done' "exec \"$(command -v git)\" \"\$@\"" > "$T/gitsays/git"; chmod +x "$T/gitsays/git"
 nologin="fatal: could not read Username for 'https://github.com': terminal prompts disabled"
 out=$(GIT_SAYS="$nologin" PATH="$T/gitsays:$PATH" A log progress work/app "Logged where git has no login" -m x -s cursor --anyway 2>&1)
-check "git without a login for the remote: hq says so, and not that the machine is offline" '[[ "$out" == *"git has no working login"* && "$out" == *"gh auth setup-git"* && "$out" != *"offline"* ]]'
+check "missing HTTPS login: log explains how to sign in before configuring git" '[[ "$out" == *"git has no working login"*"gh auth login"*"gh auth setup-git"* && "$out" != *"offline"* ]]'
 out=$(GIT_SAYS="$nologin" PATH="$T/gitsays:$PATH" ddoc)
-check "doctor names the same fix" '[[ "$out" == *"FIX  GitHub reachable with these credentials"* && "$out" == *"gh auth setup-git"* ]]'
+check "doctor gives the same HTTPS steps in order" '[[ "$out" == *"FIX  GitHub reachable with these credentials"*"gh auth login"*"gh auth setup-git"* ]]'
 out=$(GIT_SAYS="fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com" PATH="$T/gitsays:$PATH" A log progress work/app "Logged offline" -m x -s cursor --anyway 2>&1)
 check "a machine that is offline is still told that" '[[ "$out" == *"offline or sandboxed"* && "$out" != *"login"* ]]'
 nokey="git@github.com: Permission denied (publickey).
