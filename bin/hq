@@ -31,7 +31,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-VERSION = "2.3.2"
+VERSION = "2.3.3"
 
 TYPES = ("progress", "done", "decision", "blocker", "handoff", "learning", "idea")
 STATUSES = ("active", "waiting", "paused", "done", "idea", "dropped")
@@ -504,6 +504,7 @@ NET_ERR = re.compile(r"Could not resolve host|unable to access|Operation not per
 # git reached the remote and had no login to offer, or one that was refused: the machine is online
 NO_LOGIN = re.compile(r"could not read (Username|Password)|Authentication failed", re.I)
 NO_KEY = re.compile(r"Permission denied \(publickey", re.I)
+NO_WRITE = re.compile(r"write access to repository not granted|permission to \S+ denied to \S+", re.I)
 LOGIN_FIX = {
     "https": "git has no working login for GitHub on this machine (the network is fine). If you use gh: `gh auth setup-git`",
     "ssh": ("GitHub did not accept this machine's SSH key (the network is fine). Load the key (`ssh-add`), "
@@ -706,6 +707,10 @@ def push(ctx, timeout=45):
         if r.returncode == 0:
             return "pushed"
         out = (r.stdout or "") + (r.stderr or "")
+        # A read-only login can pull. Look for an explicit refusal before the
+        # generic "unable to access" line. A 403 alone can have other causes.
+        if NO_WRITE.search(out):
+            return "no-write-access"
         if re.search(r"rejected|fetch first|non-fast-forward", out):
             before = engine_bytes(ctx)
             p = pull(ctx)
@@ -743,6 +748,9 @@ def say_push(result):
                 f"{VERSION}. Take a newer engine (`hq upgrade`), then run `hq sync`.")
     if result == "no-remote":
         return "committed locally (this clone has no GitHub remote)"
+    if result == "no-write-access":
+        return ("committed locally. GitHub refused the push. Check the account's write access to this repo "
+                "and, if using a token, its Contents write permission. Then run `hq sync`.")
     if result == "offline" and LOGIN_REFUSED:
         return f"committed locally; {LOGIN_REFUSED[-1]}, then `hq sync`."
     if result == "offline":
