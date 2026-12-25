@@ -548,9 +548,9 @@ check "what the next hq command sets up by itself is information, not something 
 mkdir -p "$T/gitsays"; printf '%s\n' '#!/bin/sh' 'for a in "$@"; do case "$a" in ls-remote|pull|push|fetch) echo "$GIT_SAYS" >&2; exit 128 ;; esac; done' "exec \"$(command -v git)\" \"\$@\"" > "$T/gitsays/git"; chmod +x "$T/gitsays/git"
 nologin="fatal: could not read Username for 'https://github.com': terminal prompts disabled"
 out=$(GIT_SAYS="$nologin" PATH="$T/gitsays:$PATH" A log progress work/app "Logged where git has no login" -m x -s cursor --anyway 2>&1)
-check "git without a login for the remote: hq says so, and not that the machine is offline" '[[ "$out" == *"git has no working login"* && "$out" == *"gh auth setup-git"* && "$out" != *"offline"* ]]'
+check "missing HTTPS login: log explains how to sign in before configuring git" '[[ "$out" == *"git has no working login"*"gh auth login"*"gh auth setup-git"* && "$out" != *"offline"* ]]'
 out=$(GIT_SAYS="$nologin" PATH="$T/gitsays:$PATH" ddoc)
-check "doctor names the same fix" '[[ "$out" == *"FIX  GitHub reachable with these credentials"* && "$out" == *"gh auth setup-git"* ]]'
+check "doctor gives the same HTTPS steps in order" '[[ "$out" == *"FIX  GitHub reachable with these credentials"*"gh auth login"*"gh auth setup-git"* ]]'
 out=$(GIT_SAYS="fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com" PATH="$T/gitsays:$PATH" A log progress work/app "Logged offline" -m x -s cursor --anyway 2>&1)
 check "a machine that is offline is still told that" '[[ "$out" == *"offline or sandboxed"* && "$out" != *"login"* ]]'
 nokey="git@github.com: Permission denied (publickey).
@@ -558,6 +558,23 @@ fatal: Could not read from remote repository."
 out=$(GIT_SAYS="$nokey" PATH="$T/gitsays:$PATH" A log progress work/app "Logged where the SSH key is not accepted" -m x -s cursor --anyway 2>&1); out2=$(GIT_SAYS="$nokey" PATH="$T/gitsays:$PATH" ddoc)
 check "an SSH key GitHub does not accept: hq says that, with a fix for SSH" '[[ "$out" == *"did not accept this machine'"'"'s SSH key"* && "$out" != *"offline"* && "$out" != *"gh auth setup-git"* && "$out2" == *"-> GitHub did not accept this machine'"'"'s SSH key"* ]]'
 out=$(A sync 2>&1); check "the updates go up once git gets through" '[[ "$out" == *"pushed to GitHub"* ]] && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'
+# Reading the remote works. Only the push is refused.
+mkdir -p "$T/readonly"
+printf '%s\n' '#!/bin/sh' 'for a in "$@"; do if [ "$a" = push ]; then echo "$GIT_SAYS" >&2; exit 128; fi; done' "exec \"$(command -v git)\" \"\$@\"" > "$T/readonly/git"
+chmod +x "$T/readonly/git"
+for refusal in "remote: Write access to repository not granted.
+fatal: unable to access 'https://private-url.invalid/demo.git/': The requested URL returned error: 403" \
+               "ERROR: Permission to private-url.invalid/demo.git denied to alex.
+fatal: Could not read from remote repository."; do
+  out=$(GIT_SAYS="$refusal" PATH="$T/readonly:$PATH" A log progress work/app "Logged with read access" -m x -s cursor --anyway 2>&1)
+  check "log explains a refused push without printing the remote" '[[ "$out" == *"committed locally"*"write access"*"token"*"hq sync"* && "$out" != *"offline"* && "$out" != *"private-url"* ]]'
+  out=$(GIT_SAYS="$refusal" PATH="$T/readonly:$PATH" A sync 2>&1)
+  check "sync reports the same refusal and leaves the update local" '[[ "$out" == *"write access"*"hq sync"* && "$out" != *"offline"* && "$out" != *"private-url"* ]] && [ "$(git -C "$T/A" rev-list --count origin/main..main)" -gt 0 ]'
+done
+out=$(GIT_SAYS="fatal: unable to access remote: The requested URL returned error: 403" PATH="$T/readonly:$PATH" A sync 2>&1)
+check "an HTTP status alone does not establish a write refusal" '[[ "$out" != *"write access"* ]]'
+out=$(A sync 2>&1)
+check "sync delivers the saved updates once write access returns" '[[ "$out" == *"pushed to GitHub"* ]] && [ "$(git -C "$T/A" rev-list --count origin/main..main)" = 0 ]'
 tty_run() {  # run a command with a terminal as its stdin; exit 3 where there is no terminal to be had
   "$PY" - "$@" <<'EOF'
 import os, pty, select, sys
