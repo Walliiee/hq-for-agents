@@ -24,10 +24,10 @@ Stamped from one source that the maintainer keeps; an edit made here is overwrit
 2. A feature or bug worth a spec gets an issue: objective, requirements, done when.
 3. One change, one branch, one writer; others review. Name the branch `<tool>/<issue>-<work>`, as in `codex/400-treehouse`.
 4. Local work happens in a worktree; a cloud task uses its own checkout. Remove the worktree when the pull request merges.
-5. Open a draft pull request at the first pushed commit. Keep its description current: done, remaining, decisions, tested, next.
+5. Open a draft pull request at the first pushed commit and push every finished step, so no work waits on one machine. Keep its description current: done, remaining, decisions, tested, next.
 6. Stopping or switching machine: push, update the pull request, then one `hq log handoff` where `hq` is installed.
 7. The builder never reviews its own work. Claude builds and Codex reviews, or the reverse, against the issue.
-8. Merge at a head with green checks and a clean review. Never push to `main`. In this repo the maintainer merges.
+8. Merge at a head with green checks, a clean review and documents that match: the same pull request updates every guide, roadmap and issue it makes wrong. Never push to `main`. In this repo the maintainer merges.
 <!-- workflow:end -->
 
 ## Before a pull request
