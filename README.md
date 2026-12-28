@@ -139,7 +139,11 @@ bash tests/test_hq.sh
 bash tests/test_golden.sh
 ```
 
-`test_hq.sh`: two simulated machines share one bare remote: concurrent writes, merges, handoffs, messages, identity, config precedence and `install.sh` in a throwaway home folder. `test_golden.sh` pins what must not change by accident: who each configuration writes as (agent ids and inbox addresses), the views a fixture HQ renders, byte for byte in any time zone, and the build time for 5,000 updates. After an intended change to that output, `HQ_GOLDEN_UPDATE=1 bash tests/test_golden.sh` refreshes the goldens; review the diff before committing. CI runs both on macOS with Python 3.9 (the system `python3` on a Mac) and 3.13, and on Ubuntu with 3.10 and 3.13: on every pull request, and on a push to `main` unless it only touches HQ's own data (`updates/`, `areas/`, the views), so your own HQ does not run them on every `hq log`. Run in your own HQ, `test_hq.sh` skips the few checks that compare against the template's own `AGENTS.md`, config and areas.
+`test_hq.sh`: two simulated machines share one bare remote: concurrent writes, merges, handoffs, messages, identity, config precedence and `install.sh` in a throwaway home folder. `test_golden.sh` pins what must not change by accident: who each configuration writes as (agent ids and inbox addresses), the views a fixture HQ renders, byte for byte in any time zone, and the build time for 5,000 updates. After an intended change to that output, `HQ_GOLDEN_UPDATE=1 bash tests/test_golden.sh` refreshes the goldens; review the diff before committing.
+
+Run in your own HQ, `test_hq.sh` skips the few checks that compare against the template's own `AGENTS.md`, config and areas.
+
+CI runs both suites on Ubuntu with Python 3.10 and 3.13 for every pull request and every push to `main` that changes more than HQ data. The Sunday run at 04:37 UTC and manual runs from **Actions → test → Run workflow** also cover macOS with Python 3.9 (the system `python3` on a Mac) and 3.13. This keeps paid macOS minutes off routine changes in private copies.
 
 ## Contributing
 
