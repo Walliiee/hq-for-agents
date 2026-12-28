@@ -143,7 +143,9 @@ bash tests/test_golden.sh
 
 Run in your own HQ, `test_hq.sh` skips the few checks that compare against the template's own `AGENTS.md`, config and areas.
 
-CI runs both suites on Ubuntu with Python 3.10 and 3.13 for every pull request and every push to `main` that changes more than HQ data. The Sunday run at 04:37 UTC and manual runs from **Actions → test → Run workflow** also cover macOS with Python 3.9 (the system `python3` on a Mac) and 3.13. This keeps paid macOS minutes off routine changes in private copies.
+CI runs both suites on Ubuntu with Python 3.10 and 3.13 for every pull request and every push to `main` that changes more than HQ data.
+
+Only `Walliiee/hq-for-agents` runs the full suite every Sunday at 04:37 UTC. Copies skip scheduled jobs before GitHub allocates a runner. In any copy, choose **Actions → test → Run workflow** to run the full suite manually. Both the Sunday run and manual runs add macOS with Python 3.9 (the system `python3` on a Mac) and 3.13.
 
 ## Contributing
 

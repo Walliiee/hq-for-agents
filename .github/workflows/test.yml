@@ -21,6 +21,8 @@ on:
   workflow_dispatch:
 jobs:
   test:
+    # Skip scheduled jobs in copies before GitHub allocates any runners.
+    if: github.event_name != 'schedule' || github.repository == 'Walliiee/hq-for-agents'
     strategy:
       fail-fast: false
       matrix:
